@@ -2,20 +2,28 @@
  * Share-via-URL serialization for the DCA wizard.
  *
  * The wizard's input parameters live in the URL as readable query params
- * (`?mode=both&dotAmount=1500&dcaFrequencyBlocks=100&...`). This makes a
- * shared link a human-inspectable record of exactly what the sender typed —
- * the companion to the opaque encoded call they also share.
+ * (`?asset=HOLLAR&mode=both&dotAmount=1500&dcaFrequencyBlocks=100&...`). This
+ * makes a shared link a human-inspectable record of exactly what the sender
+ * typed — the companion to the opaque encoded call they also share.
  *
  * Only user-input fields are serialized; derived/transient state
  * (`dotPriceUsd`, `errors`, `touched`, `proposal`, `isBuilding`, `currentStep`)
  * is excluded. Parsing is fully tolerant: unknown or malformed params are
- * ignored and fall back to the value already in the base state.
+ * ignored and fall back to the value already in the base state. Links created
+ * before the `asset` param existed load as HOLLAR.
  */
 
-import type { NetworkType, ProposalMode, ProposalOrigin } from '../api/constants';
+import type { NetworkType, ProposalMode, ProposalOrigin, TargetAsset } from '../api/constants';
+import { TARGET_ASSET_LIST } from '../api/constants';
 import { calculateNumberOfReturns } from '../governance/periodic-return';
-import { deriveProposalMode } from '../governance/builder';
-import type { WizardState } from './use-wizard-state';
+import {
+  deriveProposalMode,
+  hasDcaLeg,
+  hasReturnLeg,
+  hasSplit,
+  targetVenue,
+} from '../governance/builder';
+import { applyTargetAsset, type WizardState } from './use-wizard-state';
 
 const MODES: ProposalMode[] = ['setup', 'return', 'both'];
 const NETWORKS: NetworkType[] = ['polkadot', 'paseo'];
@@ -24,29 +32,36 @@ const ORIGINS: ProposalOrigin[] = ['treasury', 'fellowship'];
 
 /**
  * Serialize the shareable fields of the current state into a query string
- * (without a leading `?`). Only fields relevant to the active mode are
+ * (without a leading `?`). Only fields relevant to the active mode / venue are
  * emitted, keeping URLs clean. Returns `''` when there is nothing to share.
  */
 export function buildSearchParams(state: WizardState): string {
   const params = new URLSearchParams();
+  const legs = { network: state.network, mode: state.mode, targetAsset: state.targetAsset };
 
+  params.set('asset', state.targetAsset);
   params.set('mode', state.mode);
   params.set('network', state.network);
   params.set('origin', state.origin);
   params.set('dcaEnabled', String(state.dcaEnabled));
   params.set('returnsEnabled', String(state.returnsEnabled));
 
-  if (state.mode !== 'return') {
+  if (hasDcaLeg(legs)) {
     if (state.dotAmount) params.set('dotAmount', state.dotAmount);
     params.set('dcaFrequencyBlocks', String(state.dcaFrequencyBlocks));
     params.set('dcaDurationDays', String(state.dcaDurationDays));
-    params.set('slippagePercent', String(state.slippagePercent));
+    if (targetVenue(legs) === 'hydration') {
+      params.set('slippagePercent', String(state.slippagePercent));
+    }
   }
 
-  if (state.mode !== 'setup') {
+  if (hasSplit(legs)) {
+    params.set('treasurySplitPercent', String(state.treasurySplitPercent));
+  }
+
+  if (hasReturnLeg(legs)) {
     params.set('returnFrequencyDays', String(state.returnFrequencyDays));
     params.set('returnFrequencyUnit', state.returnFrequencyUnit);
-    params.set('treasurySplitPercent', String(state.treasurySplitPercent));
     // In 'both' mode the count is derived from duration / frequency, so we
     // don't serialize it — it would be redundant and could drift.
     if (state.mode === 'return') {
@@ -75,7 +90,7 @@ function num(value: string | null): number | undefined {
  */
 export function applyParamsToState(search: string, base: WizardState): WizardState {
   const params = new URLSearchParams(search);
-  const next: WizardState = { ...base };
+  let next: WizardState = { ...base };
 
   const mode = params.get('mode');
   if (mode && (MODES as string[]).includes(mode)) {
@@ -140,6 +155,18 @@ export function applyParamsToState(search: string, base: WizardState): WizardSta
       next.dcaDurationDays,
       next.returnFrequencyDays,
     );
+  }
+
+  // Target asset last: an Asset Hub target pins the toggles / mode regardless of
+  // what the URL says about them, so it must win over the derivation above.
+  // Hydration targets keep whatever toggles the URL carried.
+  const asset = params.get('asset');
+  if (asset && (TARGET_ASSET_LIST as string[]).includes(asset)) {
+    const targetAsset = asset as TargetAsset;
+    next = { ...next, targetAsset };
+    if (targetVenue(next) === 'assetHub') {
+      next = applyTargetAsset(next, targetAsset);
+    }
   }
 
   return next;

@@ -18,6 +18,7 @@ export {
   ACCOUNTS,
   PARACHAIN_IDS,
   HYDRATION_ASSETS,
+  ASSET_HUB_ASSETS,
   DECIMALS,
   TIMING,
 } from "../src/api/constants";
@@ -25,6 +26,7 @@ export {
 // Unit values for convenience
 export const DOT_UNITS = 10_000_000_000n; // 10 decimals
 export const HOLLAR_UNITS = 10n ** 18n; // 18 decimals
+export const DOTUSD_UNITS = 10n ** 6n; // 6 decimals
 
 // Test-specific parameters
 export const TEST_DOT_AMOUNT = 10_000n * DOT_UNITS; // 10,000 DOT for testing

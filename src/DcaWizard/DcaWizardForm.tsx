@@ -1,11 +1,14 @@
 /**
  * DCA Wizard Form Component
- * Mode-aware form: shows setup fields, return fields, or both.
+ * Target- and mode-aware form: HOLLAR (Hydration DCA + optional returns) or
+ * dotUSD (Asset Hub swap ticks paying the beneficiaries directly).
  */
 
 import type { WizardState, WizardAction } from './use-wizard-state';
-import type { ProposalOrigin } from '../api/constants';
-import { DEFAULTS, TIMING } from '../api/constants';
+import { isAssetHubTarget } from './use-wizard-state';
+import type { ProposalOrigin, TargetAsset } from '../api/constants';
+import { DEFAULTS, DCA_CONFIG, TIMING, formatShort, getTargetAsset } from '../api/constants';
+import { tickShareOfPoolBps } from '../governance/asset-hub-swap';
 import { Card, CardContent } from '../components/ui/card';
 import { Input } from '../components/ui/input';
 import { NumberInput } from '../components/ui/number-input';
@@ -24,14 +27,6 @@ interface DcaWizardFormProps {
   onNext: () => void;
 }
 
-function formatHollarShort(amount: bigint): string {
-  if (amount === 0n) return '0';
-  const divisor = 10n ** 18n;
-  const whole = amount / divisor;
-  const cents = (amount % divisor) / 10n ** 16n;
-  return `${whole.toLocaleString()}.${cents.toString().padStart(2, '0')}`;
-}
-
 const ORIGINS: Array<{ value: ProposalOrigin; label: string; description: string }> = [
   {
     value: 'treasury',
@@ -45,11 +40,66 @@ const ORIGINS: Array<{ value: ProposalOrigin; label: string; description: string
   },
 ];
 
+const TARGETS: Array<{ value: TargetAsset; label: string; description: string }> = [
+  {
+    value: 'HOLLAR',
+    label: 'HOLLAR · on Hydration',
+    description: "Hydration's DCA pallet trades DOT → HOLLAR; a scheduled return brings HOLLAR back to Asset Hub.",
+  },
+  {
+    value: 'dotUSD',
+    label: 'dotUSD · on Asset Hub',
+    description: "Scheduled swaps on Asset Hub's DOT/dotUSD pool; each swap pays the beneficiaries directly.",
+  },
+];
+
+/** Segmented card picker shared by the origin and target choices. */
+function ChoiceGrid<T extends string>({
+  options,
+  value,
+  onChange,
+}: {
+  options: Array<{ value: T; label: string; description: string }>;
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+      {options.map((option) => {
+        const active = value === option.value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            onClick={() => onChange(option.value)}
+            className={`text-left rounded-nested p-4 transition-colors cursor-pointer ${
+              active
+                ? 'bg-selection-container-active border-2 border-default-inverted'
+                : 'bg-surface-nested border-2 border-transparent hover:bg-selection-container-hover'
+            }`}
+          >
+            <p className="text-sm font-semibold text-primary">{option.label}</p>
+            <p className="text-xs text-secondary mt-1">{option.description}</p>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
   const hasErrors = Object.keys(state.errors).length > 0;
   const { price: dotPrice } = useDotPrice();
+  const assetHub = isAssetHubTarget(state);
+  const target = getTargetAsset(state.network, state.targetAsset);
+  const symbol = target.symbol;
   const showSetup = state.dcaEnabled;
-  const showReturn = state.returnsEnabled;
+  const showReturn = state.returnsEnabled && !assetHub;
+  const showSplit = state.returnsEnabled || assetHub;
+  const calculations = state.proposal?.calculations;
+  const minFrequency = assetHub
+    ? DCA_CONFIG.ASSET_HUB.MIN_TICK_BLOCKS
+    : 10;
 
   useEffect(() => {
     dispatch({ type: 'SET_DOT_PRICE', payload: dotPrice });
@@ -64,7 +114,23 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
 
   const dotAmountNum = parseFloat(state.dotAmount) || 0;
   const usdValue = dotAmountNum * dotPrice;
-  const estimatedHollarOutput = usdValue * 0.99;
+  // HOLLAR: USD-peg estimate off the CoinGecko price. dotUSD: live pool quote from
+  // the built proposal (null until the first build completes).
+  const estimatedOutput: string | null = assetHub
+    ? calculations?.estimatedStableTotal != null
+      ? formatShort(calculations.estimatedStableTotal, target.decimals)
+      : null
+    : (usdValue * 0.99).toLocaleString(undefined, { maximumFractionDigits: 0 });
+
+  const poolPrice =
+    assetHub && calculations?.quotePerTrade != null && (calculations.dotPerTrade ?? 0n) > 0n
+      ? (Number(calculations.quotePerTrade) / 10 ** target.decimals) /
+        (Number(calculations.dotPerTrade) / 1e10)
+      : null;
+  const tickShareBps =
+    assetHub && calculations?.poolDotReserve != null && calculations.dotPerTrade != null
+      ? tickShareOfPoolBps(calculations.dotPerTrade, calculations.poolDotReserve)
+      : null;
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
@@ -75,26 +141,11 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
         <CardContent className="pt-6">
           <h2 className="text-base font-semibold text-primary mb-1">1. Origin</h2>
           <p className="text-xs text-secondary mb-4">Where the DOT comes from, and which referendum authorizes it.</p>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {ORIGINS.map((o) => {
-              const active = state.origin === o.value;
-              return (
-                <button
-                  key={o.value}
-                  type="button"
-                  onClick={() => dispatch({ type: 'SET_ORIGIN', payload: o.value })}
-                  className={`text-left rounded-nested p-4 transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-selection-container-active border-2 border-default-inverted'
-                      : 'bg-surface-nested border-2 border-transparent hover:bg-selection-container-hover'
-                  }`}
-                >
-                  <p className="text-sm font-semibold text-primary">{o.label}</p>
-                  <p className="text-xs text-secondary mt-1">{o.description}</p>
-                </button>
-              );
-            })}
-          </div>
+          <ChoiceGrid
+            options={ORIGINS}
+            value={state.origin}
+            onChange={(value) => dispatch({ type: 'SET_ORIGIN', payload: value })}
+          />
         </CardContent>
       </Card>
 
@@ -104,22 +155,37 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-base font-semibold text-primary">2. DCA</h2>
-              <p className="text-xs text-secondary">Convert DOT to HOLLAR over time on Hydration.</p>
+              <p className="text-xs text-secondary">
+                {assetHub
+                  ? `Convert DOT to ${symbol} over time on Asset Hub.`
+                  : `Convert DOT to ${symbol} over time on Hydration.`}
+              </p>
             </div>
-            <label className="flex items-center gap-2 text-xs text-tertiary cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={state.dcaEnabled}
-                onChange={(e) => dispatch({ type: 'SET_DCA_ENABLED', payload: e.target.checked })}
-                className="h-3.5 w-3.5 rounded border cursor-pointer"
-              />
-              Set up a DCA
-            </label>
+            {!assetHub && (
+              <label className="flex items-center gap-2 text-xs text-tertiary cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={state.dcaEnabled}
+                  onChange={(e) => dispatch({ type: 'SET_DCA_ENABLED', payload: e.target.checked })}
+                  className="h-3.5 w-3.5 rounded border cursor-pointer"
+                />
+                Set up a DCA
+              </label>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <Label className="text-xs text-tertiary uppercase tracking-wide">Target stablecoin</Label>
+            <ChoiceGrid
+              options={TARGETS}
+              value={state.targetAsset}
+              onChange={(value) => dispatch({ type: 'SET_TARGET_ASSET', payload: value })}
+            />
           </div>
 
           {!state.dcaEnabled && (
             <p className="text-xs text-tertiary">
-              DCA is off — this proposal will only schedule returns (e.g. to sweep leftover HOLLAR).
+              DCA is off — this proposal will only schedule returns (e.g. to sweep leftover {symbol}).
             </p>
           )}
 
@@ -166,12 +232,17 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                   <div className="bg-surface-nested rounded-nested p-4">
                     <div className="flex items-center justify-between">
                       <span className="text-2xl font-semibold text-primary">
-                        {dotAmountNum > 0
-                          ? `≈ ${estimatedHollarOutput.toLocaleString(undefined, { maximumFractionDigits: 0 })}`
-                          : '0'}
+                        {dotAmountNum > 0 ? (estimatedOutput != null ? `≈ ${estimatedOutput}` : '…') : '0'}
                       </span>
-                      <span className="text-base font-semibold text-primary ml-2">HOLLAR</span>
+                      <span className="text-base font-semibold text-primary ml-2">{symbol}</span>
                     </div>
+                    {assetHub && (
+                      <p className="text-xs text-tertiary mt-1">
+                        {poolPrice != null
+                          ? `Quoted from the Asset Hub DOT/${symbol} pool · 1 DOT ≈ ${poolPrice.toFixed(4)} ${symbol}`
+                          : `Quoted from the Asset Hub DOT/${symbol} pool`}
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -184,7 +255,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                     <div className="flex items-center gap-2">
                       <NumberInput
                         id="dcaFrequency"
-                        min="10"
+                        min={String(minFrequency)}
                         value={state.dcaFrequencyBlocks}
                         parse={(s) => parseInt(s, 10)}
                         onChange={(val) =>
@@ -195,7 +266,8 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                       <span className="text-xs text-tertiary whitespace-nowrap">blocks</span>
                     </div>
                     <p className="text-xs text-tertiary">
-                      ≈ {Math.round((state.dcaFrequencyBlocks * 6) / 60)} min
+                      ≈ {Math.round((state.dcaFrequencyBlocks * TIMING.BLOCK_TIME_SECONDS) / 60)} min
+                      {assetHub ? ' · one XCM per tick' : ''}
                     </p>
                     {state.errors.dcaFrequencyBlocks && (
                       <p className="text-xs text-error">{state.errors.dcaFrequencyBlocks}</p>
@@ -222,47 +294,68 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                     )}
                   </div>
 
-                  <div className="space-y-2">
-                    <Label htmlFor="slippage">Slippage</Label>
-                    <div className="flex items-center gap-2">
-                      <NumberInput
-                        id="slippage"
-                        min="0.1"
-                        max="10"
-                        step="0.1"
-                        value={state.slippagePercent}
-                        onChange={(val) =>
-                          dispatch({ type: 'SET_SLIPPAGE', payload: val })
-                        }
-                        className="w-full"
-                      />
-                      <span className="text-xs text-tertiary">%</span>
+                  {assetHub ? (
+                    <div className="space-y-2">
+                      <Label>Minimum per trade</Label>
+                      <div className="pt-1.5">
+                        <p className="text-base font-semibold text-primary">
+                          {calculations?.minOutPerTrade != null
+                            ? `${formatShort(calculations.minOutPerTrade, target.decimals)} ${symbol}`
+                            : '—'}
+                        </p>
+                        <p className="text-xs text-tertiary">
+                          {DCA_CONFIG.PRICE_DECLINE_BUFFER_PERCENT}% below today's pool price, fixed at proposal time
+                        </p>
+                      </div>
                     </div>
-                    {state.errors.slippagePercent && (
-                      <p className="text-xs text-error">{state.errors.slippagePercent}</p>
-                    )}
-                  </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <Label htmlFor="slippage">Slippage</Label>
+                      <div className="flex items-center gap-2">
+                        <NumberInput
+                          id="slippage"
+                          min="0.1"
+                          max="10"
+                          step="0.1"
+                          value={state.slippagePercent}
+                          onChange={(val) =>
+                            dispatch({ type: 'SET_SLIPPAGE', payload: val })
+                          }
+                          className="w-full"
+                        />
+                        <span className="text-xs text-tertiary">%</span>
+                      </div>
+                      {state.errors.slippagePercent && (
+                        <p className="text-xs text-error">{state.errors.slippagePercent}</p>
+                      )}
+                    </div>
+                  )}
 
                   <div className="space-y-2">
                     <Label>Total trades</Label>
                     <div className="pt-1.5">
                       <p className="text-base font-semibold text-primary">
-                        {state.proposal?.calculations?.totalTrades?.toLocaleString() ?? '—'}
+                        {calculations?.totalTrades?.toLocaleString() ?? '—'}
                       </p>
-                      {state.proposal?.calculations?.dotPerTrade != null && (
+                      {calculations?.dotPerTrade != null && (
                         <p className="text-xs text-tertiary">
-                          {(Number(state.proposal.calculations.dotPerTrade) / 1e10).toFixed(2)} DOT each
+                          {(Number(calculations.dotPerTrade) / 1e10).toFixed(2)} DOT each
                         </p>
                       )}
-                      {state.proposal?.calculations?.estimatedHollarTotal != null &&
-                        (state.proposal.calculations.totalTrades ?? 0) > 0 && (
+                      {calculations?.estimatedStableTotal != null &&
+                        (calculations.totalTrades ?? 0) > 0 && (
                           <p className="text-xs text-tertiary">
-                            ≈ {formatHollarShort(
-                              state.proposal.calculations.estimatedHollarTotal /
-                                BigInt(state.proposal.calculations.totalTrades),
-                            )} HOLLAR each
+                            ≈ {formatShort(
+                              calculations.estimatedStableTotal / BigInt(calculations.totalTrades),
+                              target.decimals,
+                            )} {symbol} each
                           </p>
                         )}
+                      {tickShareBps != null && Number.isFinite(tickShareBps) && (
+                        <p className="text-xs text-tertiary">
+                          {(tickShareBps / 100).toFixed(3)}% of pool DOT per trade
+                        </p>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -278,17 +371,23 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-base font-semibold text-primary">3. Destination</h2>
-              <p className="text-xs text-secondary">Return HOLLAR to the Fellowship Treasury and Salary.</p>
+              <p className="text-xs text-secondary">
+                {assetHub
+                  ? `Each swap deposits ${symbol} straight into the Fellowship Treasury and Salary accounts on Asset Hub.`
+                  : `Return ${symbol} to the Fellowship Treasury and Salary.`}
+              </p>
             </div>
-            <label className="flex items-center gap-2 text-xs text-tertiary cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={state.returnsEnabled}
-                onChange={(e) => dispatch({ type: 'SET_RETURNS_ENABLED', payload: e.target.checked })}
-                className="h-3.5 w-3.5 rounded border cursor-pointer"
-              />
-              Automatic returns
-            </label>
+            {!assetHub && (
+              <label className="flex items-center gap-2 text-xs text-tertiary cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={state.returnsEnabled}
+                  onChange={(e) => dispatch({ type: 'SET_RETURNS_ENABLED', payload: e.target.checked })}
+                  className="h-3.5 w-3.5 rounded border cursor-pointer"
+                />
+                Automatic returns
+              </label>
+            )}
           </div>
 
           {showReturn && (
@@ -428,19 +527,20 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                 )}
               </div>
 
-              {state.proposal?.calculations?.estimatedHollarPerReturn != null && (
+              {calculations?.estimatedStablePerReturn != null && (
                 <div className="mt-4 bg-surface-nested rounded-nested p-4">
                   <div className="flex justify-between text-sm">
                     <span className="text-secondary">HOLLAR per return</span>
                     <span className="font-semibold text-primary">
-                      ≈ {formatHollarShort(state.proposal.calculations.estimatedHollarPerReturn)} HOLLAR
+                      ≈ {formatShort(calculations.estimatedStablePerReturn, target.decimals)} HOLLAR
                     </span>
                   </div>
                   <div className="flex justify-between text-sm mt-2">
                     <span className="text-secondary">Total across {state.numberOfReturns} returns</span>
                     <span className="font-semibold text-primary">
-                      ≈ {formatHollarShort(
-                        state.proposal.calculations.estimatedHollarPerReturn * BigInt(state.numberOfReturns)
+                      ≈ {formatShort(
+                        calculations.estimatedStablePerReturn * BigInt(state.numberOfReturns),
+                        target.decimals,
                       )} HOLLAR
                     </span>
                   </div>
@@ -457,33 +557,40 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                   </div>
                 )}
               </div>
-
-              <div>
-                <h3 className="text-sm font-semibold text-primary mb-4">Beneficiary split</h3>
-                <div className="space-y-4">
-                  <div className="flex justify-between text-xs text-secondary">
-                    <span>Fellowship Treasury</span>
-                    <span>Fellowship Salary</span>
-                  </div>
-
-                  <Slider
-                    id="beneficiarySplit"
-                    value={state.treasurySplitPercent}
-                    onChange={(value) =>
-                      dispatch({ type: 'SET_TREASURY_SPLIT', payload: value })
-                    }
-                    min={0}
-                    max={100}
-                    step={1}
-                  />
-
-                  <div className="flex justify-between text-base font-semibold">
-                    <span className="text-primary">{state.treasurySplitPercent}%</span>
-                    <span className="text-primary">{100 - state.treasurySplitPercent}%</span>
-                  </div>
-                </div>
-              </div>
             </>
+          )}
+
+          {showSplit && (
+            <div>
+              <h3 className="text-sm font-semibold text-primary mb-4">Beneficiary split</h3>
+              <div className="space-y-4">
+                <div className="flex justify-between text-xs text-secondary">
+                  <span>Fellowship Treasury</span>
+                  <span>Fellowship Salary</span>
+                </div>
+
+                <Slider
+                  id="beneficiarySplit"
+                  value={state.treasurySplitPercent}
+                  onChange={(value) =>
+                    dispatch({ type: 'SET_TREASURY_SPLIT', payload: value })
+                  }
+                  min={0}
+                  max={100}
+                  step={1}
+                />
+
+                <div className="flex justify-between text-base font-semibold">
+                  <span className="text-primary">{state.treasurySplitPercent}%</span>
+                  <span className="text-primary">{100 - state.treasurySplitPercent}%</span>
+                </div>
+                {assetHub && (
+                  <p className="text-xs text-tertiary">
+                    Applied to every swap: each tick runs one swap per beneficiary with that share of the DOT.
+                  </p>
+                )}
+              </div>
+            </div>
           )}
         </CardContent>
       </Card>

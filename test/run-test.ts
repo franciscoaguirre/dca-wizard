@@ -6,6 +6,7 @@
  * Usage:
  *   npx tsx test/run-test.ts                    # Run connectivity test
  *   npx tsx test/run-test.ts --call "0x..."     # Run with specific batch call
+ *   npx tsx test/run-test.ts --dotusd --call "0x..."  # dotUSD (Asset Hub swap) proposal
  *
  * Prerequisites:
  *   Start Chopsticks instances in separate terminals:
@@ -41,16 +42,18 @@ import {
   monitorCollectivesXcmEvents,
 } from "./monitor";
 import { ACCOUNTS, TREASURY_FUND_AMOUNT } from "./constants";
+import { runDotUsdChecks } from "./asset-hub-swap";
 import { Binary } from "polkadot-api";
 import { XcmVersionedLocation } from "@polkadot-api/descriptors";
 import { fellowshipTreasuryPalletLocationV5 } from "../src/governance/xcm-messages";
 
 // Parse command line arguments
-function parseArgs(): { callHex: string | null; help: boolean; root: boolean } {
+function parseArgs(): { callHex: string | null; help: boolean; root: boolean; dotusd: boolean } {
   const args = process.argv.slice(2);
   let callHex: string | null = null;
   let help = false;
   let root = false;
+  let dotusd = false;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--call" && args[i + 1]) {
@@ -58,12 +61,14 @@ function parseArgs(): { callHex: string | null; help: boolean; root: boolean } {
       i++;
     } else if (args[i] === "--root") {
       root = true;
+    } else if (args[i] === "--dotusd") {
+      dotusd = true;
     } else if (args[i] === "--help" || args[i] === "-h") {
       help = true;
     }
   }
 
-  return { callHex, help, root };
+  return { callHex, help, root, dotusd };
 }
 
 function printUsage() {
@@ -79,6 +84,10 @@ Options:
   --root          Inject the call into the Asset Hub scheduler with system Root
                   origin (treasury-origin path). Default injects into the
                   Collectives scheduler with the Fellowship Architects origin.
+  --dotusd        The call is a dotUSD proposal (periodic Asset Hub swaps scheduled
+                  on Collectives). Skips the Hydration DCA checks; instead dry-runs
+                  the swap tick on Asset Hub, advances to the first tick, and prints
+                  AssetConversion.SwapExecuted events and dotUSD balance deltas.
   --help, -h      Show this help message
 
 Prerequisites:
@@ -96,13 +105,17 @@ Examples:
   # Treasury path: inject on Asset Hub with the Root origin
   npx tsx test/run-test.ts --root --call "0x1f0801..."
 
+  # dotUSD proposal (either origin): check the Asset Hub swap tick
+  npx tsx test/run-test.ts --dotusd --call "0x..."
+  npx tsx test/run-test.ts --root --dotusd --call "0x..."
+
   # Run without a call (just test connectivity)
   npx tsx test/run-test.ts
 `);
 }
 
 async function main() {
-  const { callHex, help, root } = parseArgs();
+  const { callHex, help, root, dotusd } = parseArgs();
 
   if (help) {
     printUsage();
@@ -199,6 +212,16 @@ async function main() {
       await advanceAllBlocks(clients, 5);
       await printBalanceSnapshot(clients, "After batch execution + XCM");
 
+      if (dotusd) {
+        await runDotUsdChecks(clients);
+        await printBalanceSnapshot(clients, "Final Balances");
+        console.log("\n" + "=".repeat(60));
+        console.log("   Root dotUSD Test Complete");
+        console.log("=".repeat(60) + "\n");
+        await clients.cleanup();
+        process.exit(0);
+      }
+
       console.log(
         "\n[Root · Step 8] Resolving Fellowship Treasury sovereign on Hydration...\n"
       );
@@ -268,6 +291,16 @@ async function main() {
     console.log(`Found ${schedulerEvents.length} scheduler events on Asset Hub`);
 
     await printBalanceSnapshot(clients, "After XCM propagation (Step 6)");
+
+    if (dotusd) {
+      await runDotUsdChecks(clients);
+      await printBalanceSnapshot(clients, "Final Balances");
+      await getCurrentBlocks(clients);
+      console.log("\n" + "=".repeat(60));
+      console.log("   dotUSD Test Complete");
+      console.log("=".repeat(60) + "\n");
+      return;
+    }
 
     // Step 7: Settle blocks (combined V5 setup XCM does the DCA.schedule Transact in
     // the same inbound message as the DOT deposit — no separate warmup hop, but we

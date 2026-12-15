@@ -5,7 +5,8 @@
 
 import { useState, useEffect, useMemo } from 'react';
 import type { DcaProposal } from '../governance/builder';
-import { TIMING } from '../api/constants';
+import { hasDcaLeg, hasReturnLeg, hasSplit, resolveTargetAsset, targetVenue } from '../governance/builder';
+import { DCA_CONFIG, TIMING, formatShort, getTargetAsset } from '../api/constants';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert';
@@ -19,18 +20,16 @@ interface ProposalPreviewProps {
   onNext: () => void;
 }
 
-function formatHollarDisplay(amount18: bigint): string {
-  const centi = amount18 / 10n ** 16n;
-  const whole = centi / 100n;
-  const frac = (centi % 100n).toString().padStart(2, '0');
-  return `${whole.toLocaleString()}.${frac}`;
-}
-
 export function ProposalPreview({ proposal, dotPriceUsd, onBack, onNext }: ProposalPreviewProps) {
   const { inputs, calculations } = proposal;
-  const mode = inputs.mode;
-  const showSetup = mode !== 'return';
-  const showReturn = mode !== 'setup';
+  const showSetup = hasDcaLeg(inputs);
+  const showReturn = hasReturnLeg(inputs);
+  const showSplit = hasSplit(inputs);
+  const assetHub = targetVenue(inputs) === 'assetHub';
+  const isTreasury = (inputs.origin ?? 'fellowship') === 'treasury';
+  const target = getTargetAsset(inputs.network, resolveTargetAsset(inputs));
+  const symbol = target.symbol;
+  const formatStable = (amount: bigint) => formatShort(amount, target.decimals);
   const [copied, setCopied] = useState(false);
   const [encoded, setEncoded] = useState<string | null>(null);
   const [encodingError, setEncodingError] = useState<string | null>(null);
@@ -95,8 +94,14 @@ export function ProposalPreview({ proposal, dotPriceUsd, onBack, onNext }: Propo
                 <p className="text-xl font-semibold text-primary">
                   {(Number(inputs.dotAmount ?? 0n) / 1e10).toLocaleString()} DOT
                   <span className="text-tertiary mx-2">→</span>
-                  ≈ {formatHollarDisplay(calculations?.estimatedHollarTotal ?? 0n)} HOLLAR
+                  ≈ {formatStable(calculations?.estimatedStableTotal ?? 0n)} {symbol}
                 </p>
+                {assetHub && calculations?.minOutPerTrade != null && (
+                  <p className="text-xs text-tertiary mt-1">
+                    Quoted from the Asset Hub DOT/{symbol} pool. Each swap requires at least{' '}
+                    {formatStable(calculations.minOutPerTrade)} {symbol} ({DCA_CONFIG.PRICE_DECLINE_BUFFER_PERCENT}% below today's price) or it skips until the next tick.
+                  </p>
+                )}
               </div>
             )}
 
@@ -130,12 +135,19 @@ export function ProposalPreview({ proposal, dotPriceUsd, onBack, onNext }: Propo
                         {inputs.dcaDurationDays ?? 0} days
                       </span>
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-secondary">Slippage</span>
-                      <span className="text-primary font-medium">
-                        {inputs.slippagePercent ?? 0}%
-                      </span>
-                    </div>
+                    {assetHub ? (
+                      <div className="flex justify-between">
+                        <span className="text-secondary">Venue</span>
+                        <span className="text-primary font-medium">Asset Hub pool</span>
+                      </div>
+                    ) : (
+                      <div className="flex justify-between">
+                        <span className="text-secondary">Slippage</span>
+                        <span className="text-primary font-medium">
+                          {inputs.slippagePercent ?? 0}%
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -159,7 +171,7 @@ export function ProposalPreview({ proposal, dotPriceUsd, onBack, onNext }: Propo
                     <div className="flex justify-between">
                       <span className="text-secondary">Per return</span>
                       <span className="text-primary font-medium">
-                        ≈ {formatHollarDisplay(calculations?.estimatedHollarPerReturn ?? 0n)} HOLLAR
+                        ≈ {formatStable(calculations?.estimatedStablePerReturn ?? 0n)} {symbol}
                       </span>
                     </div>
                   </div>
@@ -169,7 +181,7 @@ export function ProposalPreview({ proposal, dotPriceUsd, onBack, onNext }: Propo
               <div className="space-y-3">
                 <h4 className="text-xs font-semibold text-tertiary uppercase tracking-wide">Distribution</h4>
                 <div className="space-y-2 text-sm">
-                  {showReturn && (
+                  {showSplit && (
                     <>
                       <div className="flex justify-between">
                         <span className="text-secondary">Fellowship Treasury</span>
@@ -187,7 +199,9 @@ export function ProposalPreview({ proposal, dotPriceUsd, onBack, onNext }: Propo
                   )}
                   <div className="flex justify-between">
                     <span className="text-secondary">Governance</span>
-                    <span className="text-primary font-medium">Architects track</span>
+                    <span className="text-primary font-medium">
+                      {isTreasury ? 'Root track (Asset Hub)' : 'Architects track (Collectives)'}
+                    </span>
                   </div>
                   <div className="flex justify-between">
                     <span className="text-secondary">Est. fees</span>
@@ -212,8 +226,8 @@ export function ProposalPreview({ proposal, dotPriceUsd, onBack, onNext }: Propo
         <CardContent>
           <p className="text-sm text-secondary mb-4">
             {breakdown.totalCalls === 1
-              ? 'A single root call submitted on the Collectives chain. The Scheduler handles periodic execution where applicable.'
-              : 'Operations are wrapped in a Utility.batch_all call on the Collectives chain. The Scheduler handles periodic execution of the return cycle.'}
+              ? `A single call submitted on the ${isTreasury ? 'Asset Hub' : 'Collectives'} chain. The Collectives Scheduler handles periodic execution where applicable.`
+              : `Operations are wrapped in a Utility.batch_all call on the ${isTreasury ? 'Asset Hub' : 'Collectives'} chain. The Collectives Scheduler handles periodic execution of the ${assetHub ? 'swap ticks' : 'return cycle'}.`}
           </p>
           <div className="space-y-2">
             {breakdown.calls.map((call, idx) => (

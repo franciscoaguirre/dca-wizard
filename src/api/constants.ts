@@ -18,6 +18,43 @@ export type ProposalMode = 'setup' | 'return' | 'both';
 // - fellowship: Fellowship sub-treasury → Collectives Architects referendum
 export type ProposalOrigin = 'treasury' | 'fellowship';
 
+// Target stablecoin the DCA buys, and the venue where the trades execute.
+// - HOLLAR: Hydration DCA pallet (DOT shipped to Hydration, periodic return XCM
+//           brings HOLLAR back to Asset Hub)
+// - dotUSD: Asset Hub AssetConversion pool, swapped by a periodic XCM scheduled
+//           on Collectives; proceeds land directly in the beneficiary accounts
+export type TargetAsset = 'HOLLAR' | 'dotUSD';
+export type Venue = 'hydration' | 'assetHub';
+
+export interface TargetAssetInfo {
+  symbol: string;
+  decimals: number;
+  venue: Venue;
+  hydrationAssetId?: number; // venue === 'hydration'
+  assetHubAssetId?: number; // venue === 'assetHub' (pallet-assets id)
+}
+
+export const TARGET_ASSETS: Record<NetworkType, Record<TargetAsset, TargetAssetInfo>> = {
+  polkadot: {
+    HOLLAR: { symbol: 'HOLLAR', decimals: 18, venue: 'hydration', hydrationAssetId: 222 },
+    dotUSD: { symbol: 'dotUSD', decimals: 6, venue: 'assetHub', assetHubAssetId: 7873 },
+  },
+  paseo: {
+    HOLLAR: { symbol: 'HOLLAR', decimals: 18, venue: 'hydration', hydrationAssetId: 0 }, // TODO
+    dotUSD: { symbol: 'dotUSD', decimals: 6, venue: 'assetHub', assetHubAssetId: 0 }, // TODO
+  },
+};
+
+export const TARGET_ASSET_LIST: TargetAsset[] = ['HOLLAR', 'dotUSD'];
+
+export function getTargetAsset(network: NetworkType, asset: TargetAsset): TargetAssetInfo {
+  return TARGET_ASSETS[network][asset];
+}
+
+// pallet-assets instance index on Asset Hub; local assets are addressed by XCM as
+// (0, X2(PalletInstance(50), GeneralIndex(id))).
+export const ASSETS_PALLET_INSTANCE = 50;
+
 // Account Addresses
 export const ACCOUNTS = {
   FELLOWSHIP_TREASURY: '16VcQSRcMFy6ZHVjBvosKmo7FKqTb8ZATChDYo8ibutzLnos',
@@ -49,16 +86,19 @@ export const PARACHAIN_IDS = {
 // HOLLAR is a foreign asset referenced by its multilocation
 // (parents=1, X2(Parachain(2034), GeneralIndex(222))), not by a local numeric id.
 // USDT (1984) and USDC (1337) are the canonical Asset Hub stablecoin asset ids.
+// dotUSD (7873) is the protocol-owned stablecoin launched via OpenGov ref 1944.
 export const ASSET_HUB_ASSETS = {
   polkadot: {
     DOT: 'native', // Native asset
     USDT: 1984,
     USDC: 1337,
+    DOTUSD: 7873,
   },
   paseo: {
     DOT: 'native',
     USDT: 0, // TODO: Look up actual Paseo USDT asset id
     USDC: 0, // TODO: Look up actual Paseo USDC asset id
+    DOTUSD: 0, // TODO: Look up actual Paseo dotUSD asset id
   },
 } as const;
 
@@ -80,6 +120,7 @@ export const DECIMALS = {
   HOLLAR: 18,
   USDT: 6,
   USDC: 6,
+  DOTUSD: 6,
 } as const;
 
 // Timing Constants
@@ -106,6 +147,11 @@ export const DEFAULTS = {
 // Embedded in PayFees / WithdrawAsset on each hop and used for proposal-level estimates.
 export const PER_HOP_FEE_PLANCK = BigInt(5e8);
 
+// Rough XCM delivery fee charged on Collectives per `PolkadotXcm.send` to Asset Hub
+// (10 decimals → 0.01 DOT). Used only for the proposal-level estimate of the
+// Asset Hub swap schedule, which sends one message per tick.
+export const COLLECTIVES_DELIVERY_FEE_PLANCK = BigInt(1e8);
+
 // DCA Parameters
 export const DCA_CONFIG = {
   MAX_RETRIES: 10,
@@ -116,6 +162,19 @@ export const DCA_CONFIG = {
   // lifetime. Per-trade execution slippage is still enforced via the `slippage`
   // field; this buffer is the absolute floor against the proposal-time price.
   PRICE_DECLINE_BUFFER_PERCENT: 50,
+  // Asset Hub swap schedule limits. Every tick is one Collectives scheduler run
+  // plus one HRMP message, so the cadence is coarser than Hydration's DCA pallet.
+  ASSET_HUB: {
+    MIN_TICK_BLOCKS: 100, // ~10 min
+    DEFAULT_TICK_BLOCKS: 600, // ~1 h
+    MAX_TICKS: 2000,
+    // Per-tick size relative to the pool's DOT reserve, in basis points. Above
+    // WARN the UI warns; above MAX the proposal is rejected. Sandwiching a
+    // constant-product pool only pays off once a trade exceeds roughly the pool
+    // fee share (0.3%) of the reserve, independent of the min-out floor.
+    WARN_TICK_BPS_OF_POOL: 10,
+    MAX_TICK_BPS_OF_POOL: 30,
+  },
 } as const;
 
 // Validation Limits
@@ -189,14 +248,6 @@ export function formatDotAmount(amount: bigint): string {
   return `${whole}.${fraction.toString().padStart(DECIMALS.DOT, '0')} DOT`;
 }
 
-// Format HOLLAR amount with proper decimals (18)
-export function formatHollarAmount(amount: bigint): string {
-  const divisor = 10n ** BigInt(DECIMALS.HOLLAR);
-  const whole = amount / divisor;
-  const fraction = amount % divisor;
-  return `${whole}.${fraction.toString().padStart(DECIMALS.HOLLAR, '0')} HOLLAR`;
-}
-
 // Parse DOT amount from string
 export function parseDotAmount(amount: string): bigint {
   const [whole = '0', fraction = '0'] = amount.split('.');
@@ -204,9 +255,27 @@ export function parseDotAmount(amount: string): bigint {
   return BigInt(whole) * BigInt(10 ** DECIMALS.DOT) + BigInt(paddedFraction);
 }
 
-// Parse HOLLAR amount from string (18 decimals; pure bigint path for precision)
-export function parseHollarAmount(amount: string): bigint {
+// Parse a decimal string into base units for an asset with `decimals` places.
+// Pure bigint path so 18-decimal amounts keep full precision.
+export function parseUnits(amount: string, decimals: number): bigint {
   const [whole = '0', fraction = '0'] = amount.split('.');
-  const paddedFraction = fraction.padEnd(DECIMALS.HOLLAR, '0').slice(0, DECIMALS.HOLLAR);
-  return BigInt(whole) * 10n ** BigInt(DECIMALS.HOLLAR) + BigInt(paddedFraction);
+  const paddedFraction = fraction.padEnd(decimals, '0').slice(0, decimals);
+  return BigInt(whole) * 10n ** BigInt(decimals) + BigInt(paddedFraction);
+}
+
+// Full-precision decimal string, optionally suffixed with the symbol.
+export function formatUnits(amount: bigint, decimals: number, symbol?: string): string {
+  const divisor = 10n ** BigInt(decimals);
+  const whole = amount / divisor;
+  const fraction = amount % divisor;
+  const text = `${whole}.${fraction.toString().padStart(decimals, '0')}`;
+  return symbol ? `${text} ${symbol}` : text;
+}
+
+// Display string with thousands separators and two fractional digits.
+export function formatShort(amount: bigint, decimals: number): string {
+  const divisor = 10n ** BigInt(decimals);
+  const whole = amount / divisor;
+  const cents = ((amount % divisor) * 100n) / divisor;
+  return `${whole.toLocaleString()}.${cents.toString().padStart(2, '0')}`;
 }

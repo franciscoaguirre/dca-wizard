@@ -1,6 +1,6 @@
 /**
  * Fellowship Treasury & Salary balance queries.
- * Reads DOT, USDT, USDC, and HOLLAR balances on Asset Hub for both accounts.
+ * Reads DOT, USDT, USDC, dotUSD, and HOLLAR balances on Asset Hub for both accounts.
  */
 
 import { useEffect, useState } from 'react';
@@ -12,6 +12,7 @@ export interface AccountBalances {
   dot: bigint;
   usdt: bigint;
   usdc: bigint;
+  dotusd: bigint;
   hollar: bigint;
 }
 
@@ -23,7 +24,7 @@ export interface TreasuryBalancesResult {
   error: string | null;
 }
 
-const ZERO: AccountBalances = { dot: 0n, usdt: 0n, usdc: 0n, hollar: 0n };
+const ZERO: AccountBalances = { dot: 0n, usdt: 0n, usdc: 0n, dotusd: 0n, hollar: 0n };
 const REFRESH_MS = 30_000;
 
 async function fetchAccountBalances(
@@ -33,12 +34,14 @@ async function fetchAccountBalances(
   const api = await getAssetHubApi(network);
   const usdtId = ASSET_HUB_ASSETS[network].USDT;
   const usdcId = ASSET_HUB_ASSETS[network].USDC;
+  const dotUsdId = ASSET_HUB_ASSETS[network].DOTUSD;
   const hollarKey = hollarAssetIdV5(network);
 
-  const [system, usdt, usdc, hollar] = await Promise.all([
+  const [system, usdt, usdc, dotusd, hollar] = await Promise.all([
     api.query.System.Account.getValue(address),
     api.query.Assets.Account.getValue(usdtId, address),
     api.query.Assets.Account.getValue(usdcId, address),
+    api.query.Assets.Account.getValue(dotUsdId, address),
     api.query.ForeignAssets.Account.getValue(hollarKey, address),
   ]);
 
@@ -46,6 +49,7 @@ async function fetchAccountBalances(
     dot: system?.data?.free ?? 0n,
     usdt: usdt?.balance ?? 0n,
     usdc: usdc?.balance ?? 0n,
+    dotusd: dotusd?.balance ?? 0n,
     hollar: hollar?.balance ?? 0n,
   };
 }
