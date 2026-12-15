@@ -1,16 +1,21 @@
 /**
  * XCM Message Builders (V5)
  *
- * Two XCMs are produced — both sent from Collectives via PolkadotXcm.send to AH:
+ * Three XCMs are produced — all sent from Collectives via PolkadotXcm.send to AH:
  *
  *   1. buildSetupXcm    — DOT deposit + DCA.schedule Transact in a single inbound XCM
- *      on Hydration, via V5 InitiateTransfer { preserve_origin: true }.
+ *      on Hydration, via V5 InitiateTransfer { preserve_origin: true }. (HOLLAR)
  *
  *   2. buildPeriodicReturnXcm — Collectives → AH → Hydration → AH return:
  *      AH withdraws a small DOT fee from FellowshipTreasury, hops to Hydration with
  *      preserve_origin to land as the FT-pallet sovereign, withdraws HOLLAR + DOT
  *      from that sovereign, then InitiateTransfer back to AH with HOLLAR as
- *      ReserveDeposit (Hydration is HOLLAR's reserve) and DOT as ReserveWithdraw.
+ *      ReserveDeposit (Hydration is HOLLAR's reserve) and DOT as ReserveWithdraw. (HOLLAR)
+ *
+ *   3. buildSwapTickXcm — one Asset Hub swap tick: alias to the FT pallet and
+ *      Transact an AssetConversion swap (DOT → dotUSD) as the FT account, with the
+ *      proceeds sent straight to the beneficiaries. Scheduled periodically on
+ *      Collectives, like (2). (dotUSD)
  *
  * The Collectives sends are dispatched with the Architects origin — directly by a
  * Collectives referendum, or by the treasury path's buildSuperuserTransactXcm hop
@@ -34,6 +39,7 @@ import {
   XcmV3WeightLimit,
   XcmV2MultiassetWildFungibility,
   XcmV2OriginKind,
+  XcmV3MaybeErrorCode,
 } from '@polkadot-api/descriptors';
 import { Binary, Enum, getSs58AddressInfo } from 'polkadot-api';
 import type { NetworkType } from '../api/constants';
@@ -41,6 +47,7 @@ import {
   getParachainId,
   getHydrationAssetId,
   ACCOUNTS,
+  ASSETS_PALLET_INSTANCE,
   FELLOWSHIP_TREASURY_PALLET_INDEX,
 } from '../api/constants';
 
@@ -113,8 +120,9 @@ export const DOT_ASSET_ID_V5 = {
  * One Transact per call — NOT a single batch_all — because Transact decodes its call
  * with MAX_XCM_DECODE_DEPTH = 8 and the return leg (dispatch_as → schedule_after →
  * send → nested return XCM) already sits at exactly that depth; a batch_all wrapper
- * adds a Vec level and fails to decode. The executor halts at the first failed
- * instruction, so ordering semantics match batch_all.
+ * adds a Vec level and fails to decode. Note that a Transact whose call *dispatches*
+ * with an error does not halt the XCM: the result lands in the transact-status
+ * register and execution continues. Only decode / origin / weight failures stop it.
  */
 export function buildSuperuserTransactXcm(encodedCalls: Binary[]): XcmVersionedXcm {
   return XcmVersionedXcm.V5([
@@ -146,6 +154,70 @@ export function hollarAssetIdV5(network: NetworkType) {
       XcmV5Junction.GeneralIndex(BigInt(hollarId)),
     ] as const),
   };
+}
+
+/**
+ * Location of a pallet-assets asset from Asset Hub's own point of view:
+ * (0, X2(PalletInstance(50), GeneralIndex(id))). This is the form used in
+ * AssetConversion pool keys and swap paths on Asset Hub.
+ */
+export function assetHubLocalAssetLocationV5(assetId: number) {
+  return {
+    parents: 0,
+    interior: XcmV5Junctions.X2([
+      XcmV5Junction.PalletInstance(ASSETS_PALLET_INSTANCE),
+      XcmV5Junction.GeneralIndex(BigInt(assetId)),
+    ] as const),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Swap-tick XCM — one Asset Hub AssetConversion swap, executed as the FT account
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the AH-side XCM for one Asset Hub swap tick.
+ *
+ * On AH (sent by Collectives.PolkadotXcm.send with Architects origin, scheduled
+ * periodically on the Collectives scheduler):
+ *   - AliasOrigin → Fellowship Treasury pallet location (same prefix as the setup
+ *     and return XCMs, accepted by AH's FellowshipArchitectsAliases)
+ *   - UnpaidExecution (Fellowship entities are in AH's unpaid-execution allow-list)
+ *   - Transact(SovereignAccount, call): AH's `SovereignSignedViaLocation` converts
+ *     the aliased FT-pallet location to Signed(FT account on AH), so the call
+ *     (a `Utility.batch_all` of `AssetConversion.swap_exact_tokens_for_tokens`)
+ *     withdraws DOT from the FT account and pays dotUSD to the beneficiaries.
+ *   - ExpectTransactStatus(Success): a swap that dispatches with an error (e.g. the
+ *     pool pays less than `amount_out_min`) would otherwise be swallowed into the
+ *     transact-status register and the message reported as processed successfully.
+ *     This turns it into a visible `MessageQueue.Processed { success: false }`.
+ *
+ * The Transact payload is opaque bytes to the XCM decoder, so the treasury-origin
+ * nesting (AH Root → send → Transact(Superuser) → dispatch_as → schedule_after →
+ * send → this XCM) stays well under MAX_XCM_DECODE_DEPTH, unlike the return leg.
+ */
+export function buildSwapTickXcm(
+  network: NetworkType,
+  swapCallEncoded: Binary,
+): XcmVersionedXcm {
+  const ftLocation = fellowshipTreasuryPalletLocationV5(network);
+
+  return XcmVersionedXcm.V5([
+    XcmV5Instruction.AliasOrigin(ftLocation),
+
+    XcmV5Instruction.UnpaidExecution({
+      weight_limit: XcmV3WeightLimit.Unlimited(),
+      check_origin: undefined,
+    }),
+
+    XcmV5Instruction.Transact({
+      origin_kind: XcmV2OriginKind.SovereignAccount(),
+      call: swapCallEncoded,
+      fallback_max_weight: undefined,
+    }),
+
+    XcmV5Instruction.ExpectTransactStatus(XcmV3MaybeErrorCode.Success()),
+  ]);
 }
 
 // ---------------------------------------------------------------------------

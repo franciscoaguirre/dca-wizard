@@ -136,21 +136,24 @@ export function calculateDotPerTrade(
 }
 
 /**
- * Estimate HOLLAR output for a given DOT amount and DOT price in USD.
- * HOLLAR is USD-pegged, so 1 HOLLAR ≈ 1 USD.
+ * Estimate stablecoin output for a given DOT amount and DOT price in USD,
+ * assuming the stable is USD-pegged (1 unit ≈ 1 USD).
  *
  * Bigint throughout: floats lose precision when scaled to 18 decimals beyond ~2^53.
  * Price kept as a fixed-point micro-USD value:
  *
- *   hollar18 = (dot_planck / 10^10) * (priceMicroUsd / 10^6) * 10^18
- *            = (dot_planck * priceMicroUsd) * 10^2
+ *   stable = (dot_planck / 10^10) * (priceMicroUsd / 10^6) * 10^decimals
+ *          = dot_planck * priceMicroUsd * 10^decimals / 10^16
+ *
+ * For 18 decimals this is `× 10^2`; for 6 decimals it is `÷ 10^10`.
  */
-export function estimateHollarFromDot(
+export function estimateStableFromDot(
   dotAmountPlanck: bigint,
-  dotPriceInUsd: number
+  dotPriceInUsd: number,
+  decimals: number,
 ): bigint {
   const dotPriceMicroUsd = BigInt(Math.floor(dotPriceInUsd * 1e6));
-  return dotAmountPlanck * dotPriceMicroUsd * 100n;
+  return (dotAmountPlanck * dotPriceMicroUsd * 10n ** BigInt(decimals)) / 10n ** 16n;
 }
 
 const sovereignCache = new Map<NetworkType, string>();

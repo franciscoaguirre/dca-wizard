@@ -8,8 +8,9 @@
 
 import { useState } from 'react';
 import type { DcaProposal } from '../governance/builder';
+import { hasDcaLeg, hasReturnLeg, resolveTargetAsset, targetVenue } from '../governance/builder';
 import { encodeProposal } from '../governance/call-encoder';
-import { TIMING } from '../api/constants';
+import { TIMING, getTargetAsset } from '../api/constants';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert';
@@ -88,6 +89,8 @@ export function SubmitProposal({ proposal, onBack }: SubmitProposalProps) {
   const isProcessing = status.kind === 'submitting' || status.kind === 'connecting';
   const isTreasury = (proposal.inputs.origin ?? 'fellowship') === 'treasury';
   const trackingBase = isTreasury ? POLKASSEMBLY_POLKADOT : POLKASSEMBLY_COLLECTIVES;
+  const assetHub = targetVenue(proposal.inputs) === 'assetHub';
+  const targetSymbol = getTargetAsset(proposal.inputs.network, resolveTargetAsset(proposal.inputs)).symbol;
 
   const handleConnect = async () => {
     setStatus({ kind: 'connecting' });
@@ -280,8 +283,9 @@ export function SubmitProposal({ proposal, onBack }: SubmitProposalProps) {
         <CardContent>
           <div className="divide-y divide-divider">
             <SummaryRow label="Network" value={proposal.inputs.network === 'polkadot' ? 'Polkadot' : 'Paseo'} />
-            <SummaryRow label="Mode" value={modeLabel(proposal.inputs.mode)} />
-            {proposal.inputs.mode !== 'return' && (
+            <SummaryRow label="Target" value={`${targetSymbol} on ${assetHub ? 'Asset Hub' : 'Hydration'}`} />
+            <SummaryRow label="Mode" value={modeLabel(proposal.inputs.mode, assetHub)} />
+            {hasDcaLeg(proposal.inputs) && (
               <>
                 <SummaryRow
                   label="DOT amount"
@@ -295,7 +299,7 @@ export function SubmitProposal({ proposal, onBack }: SubmitProposalProps) {
                 <SummaryRow label="Trades" value={String(proposal.calculations.totalTrades)} />
               </>
             )}
-            {proposal.inputs.mode !== 'setup' && (
+            {hasReturnLeg(proposal.inputs) && (
               <SummaryRow
                 label="Returns"
                 value={`${proposal.inputs.numberOfReturns}× every ${proposal.inputs.returnFrequencyDays} days`}
@@ -348,7 +352,12 @@ export function SubmitProposal({ proposal, onBack }: SubmitProposalProps) {
                   ? 'Engage with the community to discuss and promote the proposal.'
                   : 'Engage with the Fellowship to discuss and promote the proposal.'}
               </li>
-              <li>If approved, execution is automatic. Watch DCA progress on Hydration.</li>
+              <li>
+                If approved, execution is automatic.{' '}
+                {assetHub
+                  ? 'Watch the scheduled swaps on Asset Hub and the Collectives scheduler.'
+                  : 'Watch DCA progress on Hydration.'}
+              </li>
             </ol>
           </CardContent>
         </Card>
@@ -486,7 +495,8 @@ function SubmissionStatus({ status, isTreasury }: { status: Status; isTreasury: 
   return null;
 }
 
-function modeLabel(mode: DcaProposal['inputs']['mode']): string {
+function modeLabel(mode: DcaProposal['inputs']['mode'], assetHub: boolean): string {
+  if (assetHub) return 'Scheduled swaps';
   switch (mode) {
     case 'setup':
       return 'Setup only';

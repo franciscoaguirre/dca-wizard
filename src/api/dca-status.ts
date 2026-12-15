@@ -6,16 +6,26 @@
  *
  *  1. Hydration — `DCA.schedule`s whose `owner` is the Fellowship Treasury pallet
  *     sovereign account on Hydration (the authoritative DOT→HOLLAR signal).
- *  2. Collectives — periodic "cash-out" return messages parked in `Scheduler.Agenda`:
- *     `PolkadotXcm.send` calls that deposit accumulated HOLLAR back to the Fellowship
- *     Treasury / Salary accounts on Asset Hub.
+ *  2. Collectives — periodic tasks parked in `Scheduler.Agenda` as `PolkadotXcm.send`
+ *     calls to Asset Hub, of two kinds:
+ *       - HOLLAR "cash-out" returns that deposit accumulated HOLLAR back to the
+ *         Fellowship Treasury / Salary accounts on Asset Hub (InitiateTransfer).
+ *       - dotUSD swap ticks that Transact an AssetConversion swap as the Fellowship
+ *         Treasury account, paying the beneficiaries directly (Transact).
  */
 
 import { useEffect, useState } from 'react';
 import { getSs58AddressInfo } from 'polkadot-api';
-import { ACCOUNTS, HYDRATION_ASSETS, type NetworkType } from './constants';
+import {
+  ACCOUNTS,
+  ASSET_HUB_ASSETS,
+  HYDRATION_ASSETS,
+  type NetworkType,
+  type TargetAsset,
+} from './constants';
 import { getHydrationApi } from './clients/hydration';
 import { getCollectivesApi } from './clients/collectives';
+import { getAssetHubApi } from './clients/dotAh';
 import { getFellowshipTreasurySovereignOnHydration } from '../governance/dca-setup';
 
 export interface HydrationSchedule {
@@ -46,23 +56,40 @@ export interface HydrationDcaStatus {
   currentBlock: number;
 }
 
-export interface CollectivesReturn {
-  /** Agenda block the cash-out is scheduled for. */
+export interface CollectivesSwapDetails {
+  /** Stablecoin bought per tick, if recognised (null for an unknown pool asset). */
+  asset: TargetAsset | null;
+  /** DOT sold per tick across all legs (planck, 10 decimals). */
+  dotPerTick: bigint;
+  /** Accounts the swap proceeds are paid to. */
+  beneficiaries: string[];
+}
+
+export interface CollectivesScheduledTask {
+  /** `return`: HOLLAR cash-out from Hydration. `swap`: Asset Hub swap tick. */
+  kind: 'return' | 'swap';
+  /** Agenda block the task is scheduled for. */
   block: number;
   /** Blocks between repetitions, if periodic. */
   periodBlocks: number | null;
   /** Remaining repetitions, if periodic. */
   remaining: number | null;
+  /** Present for `kind === 'swap'`. */
+  swap?: CollectivesSwapDetails;
 }
 
-export interface CollectivesReturnStatus {
-  returns: CollectivesReturn[];
+export interface CollectivesScheduleStatus {
+  /** All recognised tasks, soonest first. */
+  tasks: CollectivesScheduledTask[];
+  /** Convenience views of `tasks` by kind. */
+  returns: CollectivesScheduledTask[];
+  swaps: CollectivesScheduledTask[];
   currentBlock: number;
 }
 
 export interface DcaStatusResult {
   hydration: HydrationDcaStatus | null;
-  collectives: CollectivesReturnStatus | null;
+  collectives: CollectivesScheduleStatus | null;
   loading: boolean;
   error: string | null;
 }
@@ -132,15 +159,83 @@ export async function fetchHydrationDcaStatus(
   return { owner, schedules, dotRemaining, hollarAccumulated, currentBlock };
 }
 
+// Loosely-typed views of decoded calls / instructions. The typed descriptors
+// model these as deep anonymous unions; we only need a few fields.
+interface DecodedCall {
+  type: string;
+  value: { type: string; value: unknown };
+}
+interface SwapArgs {
+  path: Array<{ parents: number; interior: { type: string; value: unknown } }>;
+  amount_in: bigint;
+  send_to: string;
+}
+interface V5Instruction {
+  type: string;
+  value: unknown;
+}
+
+/** The pallet-assets id a swap-path location points at, if it is an AH local asset. */
+function localAssetIdOf(location: SwapArgs['path'][number]): number | null {
+  if (location.parents !== 0 || location.interior.type !== 'X2') return null;
+  const junctions = location.interior.value as Array<{ type: string; value: unknown }>;
+  const index = junctions.find((junction) => junction.type === 'GeneralIndex');
+  return index ? Number(index.value as bigint) : null;
+}
+
 /**
- * Scheduled cash-out return messages on Collectives that pay the Fellowship
- * Treasury / Salary accounts. Iterates the scheduler agenda, decodes each future
- * task, keeps `PolkadotXcm.send` calls, and matches by the beneficiary account ids
- * embedded in the return XCM. Exported for the Chopsticks harness.
+ * Decode the Transact payload of a swap-tick XCM into its swap legs. Accepts a
+ * bare `AssetConversion.swap_exact_tokens_for_tokens` or a `Utility.batch_all`
+ * of them; anything else returns null.
  */
-export async function fetchCollectivesReturnStatus(
+async function decodeSwapTick(
   network: NetworkType,
-): Promise<CollectivesReturnStatus> {
+  callBytes: Parameters<Awaited<ReturnType<typeof getAssetHubApi>>['txFromCallData']>[0],
+): Promise<CollectivesSwapDetails | null> {
+  const ah = await getAssetHubApi(network);
+  let decoded: DecodedCall;
+  try {
+    decoded = (await ah.txFromCallData(callBytes)).decodedCall as DecodedCall;
+  } catch {
+    return null;
+  }
+
+  const calls: DecodedCall[] =
+    decoded.type === 'Utility' && decoded.value.type === 'batch_all'
+      ? ((decoded.value.value as { calls: DecodedCall[] }).calls ?? [])
+      : [decoded];
+
+  if (calls.length === 0) return null;
+
+  let dotPerTick = 0n;
+  const beneficiaries: string[] = [];
+  let asset: TargetAsset | null = null;
+
+  for (const call of calls) {
+    if (call.type !== 'AssetConversion' || call.value.type !== 'swap_exact_tokens_for_tokens') {
+      return null;
+    }
+    const args = call.value.value as SwapArgs;
+    dotPerTick += args.amount_in;
+    beneficiaries.push(args.send_to);
+    const outId = localAssetIdOf(args.path[args.path.length - 1]);
+    if (outId !== null && outId === ASSET_HUB_ASSETS[network].DOTUSD) asset = 'dotUSD';
+  }
+
+  return { asset, dotPerTick, beneficiaries };
+}
+
+/**
+ * Periodic tasks on the Collectives scheduler that belong to the Fellowship DCA.
+ * Iterates the agenda, decodes each future task, keeps `PolkadotXcm.send` calls,
+ * and classifies the V5 message: an InitiateTransfer paying the Fellowship
+ * Treasury / Salary accounts is a HOLLAR return; a Transact whose payload is an
+ * AssetConversion swap paid to those accounts is a dotUSD swap tick. Exported for
+ * the Chopsticks harness.
+ */
+export async function fetchCollectivesScheduleStatus(
+  network: NetworkType,
+): Promise<CollectivesScheduleStatus> {
   const c = await getCollectivesApi(network);
 
   const [currentBlock, agenda] = await Promise.all([
@@ -148,7 +243,7 @@ export async function fetchCollectivesReturnStatus(
     c.query.Scheduler.Agenda.getEntries(),
   ]);
 
-  const returns: CollectivesReturn[] = [];
+  const tasks: CollectivesScheduledTask[] = [];
 
   for (const entry of agenda) {
     const block = entry.keyArgs[0];
@@ -169,34 +264,59 @@ export async function fetchCollectivesReturnStatus(
       }
       if (!bytes) continue;
 
-      // Confirm it is a PolkadotXcm.send, then match the beneficiary accounts.
+      // Confirm it is a PolkadotXcm.send and pull out the V5 instruction list.
+      let instructions: V5Instruction[] | null = null;
       try {
-        const tx = await c.txFromCallData(bytes);
-        const decoded = tx.decodedCall;
+        const decoded = (await c.txFromCallData(bytes)).decodedCall as DecodedCall;
         if (decoded.type !== 'PolkadotXcm' || decoded.value.type !== 'send') continue;
+        const message = (decoded.value.value as { message: { type: string; value: unknown } }).message;
+        if (message.type === 'V5') instructions = message.value as V5Instruction[];
       } catch {
         continue; // undecodable call — not ours
       }
 
-      const hex = bytes.asHex().toLowerCase();
-      if (!hex.includes(TREASURY_KEY_HEX) && !hex.includes(SALARY_KEY_HEX)) continue;
-
       const periodic = task.maybe_periodic;
-      returns.push({
+      const base = {
         block,
         periodBlocks: periodic ? periodic[0] : null,
         remaining: periodic ? periodic[1] : null,
-      });
+      };
+
+      const transact = instructions?.find((instruction) => instruction.type === 'Transact');
+      if (transact) {
+        const swap = await decodeSwapTick(
+          network,
+          (transact.value as { call: Parameters<typeof decodeSwapTick>[1] }).call,
+        );
+        if (!swap) continue;
+        const ours = swap.beneficiaries.every(
+          (account) => account === ACCOUNTS.FELLOWSHIP_TREASURY || account === ACCOUNTS.FELLOWSHIP_SALARY,
+        );
+        if (!ours) continue;
+        tasks.push({ kind: 'swap', ...base, swap });
+        continue;
+      }
+
+      // Return leg (V5 InitiateTransfer, or an older message version): match the
+      // beneficiary account ids embedded in the return XCM.
+      const hex = bytes.asHex().toLowerCase();
+      if (!hex.includes(TREASURY_KEY_HEX) && !hex.includes(SALARY_KEY_HEX)) continue;
+      tasks.push({ kind: 'return', ...base });
     }
   }
 
-  returns.sort((a, b) => a.block - b.block);
-  return { returns, currentBlock };
+  tasks.sort((a, b) => a.block - b.block);
+  return {
+    tasks,
+    returns: tasks.filter((task) => task.kind === 'return'),
+    swaps: tasks.filter((task) => task.kind === 'swap'),
+    currentBlock,
+  };
 }
 
 export function useFellowshipDcaStatus(network: NetworkType): DcaStatusResult {
   const [hydration, setHydration] = useState<HydrationDcaStatus | null>(null);
-  const [collectives, setCollectives] = useState<CollectivesReturnStatus | null>(null);
+  const [collectives, setCollectives] = useState<CollectivesScheduleStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -207,7 +327,7 @@ export function useFellowshipDcaStatus(network: NetworkType): DcaStatusResult {
       try {
         const [h, c] = await Promise.all([
           fetchHydrationDcaStatus(network),
-          fetchCollectivesReturnStatus(network),
+          fetchCollectivesScheduleStatus(network),
         ]);
         if (cancelled) return;
         setHydration(h);

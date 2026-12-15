@@ -1,21 +1,29 @@
 /**
  * DCA Wizard State Management
- * Uses useReducer to manage form state and validation across three ProposalMode
- * flows: setup / return / both.
+ * Uses useReducer to manage form state and validation across the target assets
+ * (HOLLAR on Hydration, dotUSD on Asset Hub) and the three ProposalMode flows:
+ * setup / return / both. dotUSD is always `setup` (swap ticks only).
  */
 
 import { useReducer, useEffect } from 'react';
-import type { NetworkType, ProposalMode, ProposalOrigin } from '../api/constants';
+import type { NetworkType, ProposalMode, ProposalOrigin, TargetAsset } from '../api/constants';
 import type { DcaWizardInputs, DcaProposal } from '../governance/builder';
 import {
   DEFAULTS,
+  DCA_CONFIG,
   VALIDATION,
+  getTargetAsset,
   parseDotAmount,
-  parseHollarAmount,
+  parseUnits,
 } from '../api/constants';
 import {
   buildDcaProposal,
   deriveProposalMode,
+  hasDcaLeg,
+  hasReturnLeg,
+  hasSplit,
+  minFrequencyBlocks,
+  targetVenue,
 } from '../governance/builder';
 import { calculateNumberOfReturns } from '../governance/periodic-return';
 import { applyParamsToState, buildSearchParams } from './share-url';
@@ -27,6 +35,7 @@ export interface WizardState {
   network: NetworkType;
   mode: ProposalMode;
   origin: ProposalOrigin;
+  targetAsset: TargetAsset;
   dcaEnabled: boolean;
   returnsEnabled: boolean;
 
@@ -64,6 +73,7 @@ export interface WizardState {
 export type WizardAction =
   | { type: 'SET_MODE'; payload: ProposalMode }
   | { type: 'SET_ORIGIN'; payload: ProposalOrigin }
+  | { type: 'SET_TARGET_ASSET'; payload: TargetAsset }
   | { type: 'SET_DCA_ENABLED'; payload: boolean }
   | { type: 'SET_RETURNS_ENABLED'; payload: boolean }
   | { type: 'SET_DOT_AMOUNT'; payload: string }
@@ -90,6 +100,7 @@ const initialState: WizardState = {
   network: 'polkadot',
   mode: 'both',
   origin: 'fellowship',
+  targetAsset: 'HOLLAR',
   dcaEnabled: true,
   returnsEnabled: true,
   dotAmount: '',
@@ -122,14 +133,34 @@ function getFieldValue(state: WizardState, field: ValidatableField): WizardState
   return state[field];
 }
 
+/** Copy of `errors` without `key`. */
+function withoutError(errors: Record<string, string>, key: string): Record<string, string> {
+  const rest = { ...errors };
+  delete rest[key];
+  return rest;
+}
+
+/** The subset of state the venue / leg predicates need. */
+function legInputs(state: WizardState) {
+  return { network: state.network, mode: state.mode, targetAsset: state.targetAsset };
+}
+
+/** Whether the selected target trades on Asset Hub (dotUSD) rather than Hydration. */
+export function isAssetHubTarget(state: Pick<WizardState, 'network' | 'targetAsset'>): boolean {
+  return targetVenue(state) === 'assetHub';
+}
+
 /**
- * Validate individual field. Some fields are only relevant in certain modes —
- * return null for fields not applicable to the current mode.
+ * Validate individual field. Some fields are only relevant for certain modes or
+ * venues — return null for fields not applicable to the current state.
  */
 function validateField(field: string, value: WizardState[ValidatableField], state: WizardState): string | null {
+  const legs = legInputs(state);
+  const venue = targetVenue(legs);
+
   switch (field) {
     case 'dotAmount': {
-      if (state.mode === 'return') return null;
+      if (!hasDcaLeg(legs)) return null;
       const strValue = value as string;
       if (!strValue || strValue === '') {
         return 'DOT amount is required';
@@ -155,7 +186,7 @@ function validateField(field: string, value: WizardState[ValidatableField], stat
         return 'HOLLAR per return is required';
       }
       try {
-        const amount = parseHollarAmount(strValue);
+        const amount = parseUnits(strValue, getTargetAsset(state.network, 'HOLLAR').decimals);
         if (amount <= 0n) {
           return 'HOLLAR per return must be greater than 0';
         }
@@ -166,16 +197,17 @@ function validateField(field: string, value: WizardState[ValidatableField], stat
     }
 
     case 'dcaFrequencyBlocks': {
-      if (state.mode === 'return') return null;
+      if (!hasDcaLeg(legs)) return null;
       const numValue = value as number;
-      if (numValue < VALIDATION.MIN_DCA_FREQUENCY_BLOCKS) {
-        return `Minimum DCA frequency is ${VALIDATION.MIN_DCA_FREQUENCY_BLOCKS} blocks`;
+      const minimum = minFrequencyBlocks(venue);
+      if (numValue < minimum) {
+        return `Minimum DCA frequency is ${minimum} blocks`;
       }
       return null;
     }
 
     case 'dcaDurationDays': {
-      if (state.mode === 'return') return null;
+      if (!hasDcaLeg(legs)) return null;
       const numValue = value as number;
       if (numValue <= 0) {
         return 'DCA duration must be greater than 0 days';
@@ -184,7 +216,8 @@ function validateField(field: string, value: WizardState[ValidatableField], stat
     }
 
     case 'slippagePercent': {
-      if (state.mode === 'return') return null;
+      // Only Hydration's DCA pallet has a per-trade slippage parameter.
+      if (!hasDcaLeg(legs) || venue !== 'hydration') return null;
       const numValue = value as number;
       if (numValue < 0.1 || numValue > 10) {
         return 'Slippage must be between 0.1% and 10%';
@@ -204,7 +237,7 @@ function validateField(field: string, value: WizardState[ValidatableField], stat
     }
 
     case 'treasurySplitPercent': {
-      if (state.mode === 'setup') return null;
+      if (!hasSplit(legs)) return null;
       const numValue = value as number;
       if (numValue < 0 || numValue > 100) {
         return 'Treasury split must be between 0 and 100';
@@ -250,7 +283,7 @@ function updateFieldWithValidation<K extends ValidatableField>(
 ): WizardState {
   const nextState = { ...state, [field]: value };
   const error = validateField(field, value, nextState);
-  const { [field]: _, ...restErrors } = state.errors;
+  const restErrors = withoutError(state.errors, field);
   return {
     ...nextState,
     errors: error ? { ...restErrors, [field]: error } : restErrors,
@@ -269,6 +302,40 @@ function validateCombination(dcaEnabled: boolean, returnsEnabled: boolean): stri
 }
 
 /**
+ * Apply a target-asset choice to the toggles / mode. dotUSD has exactly one call
+ * shape (scheduled swaps), so it pins DCA on, returns off and mode 'setup', and
+ * lifts the frequency to the Asset Hub minimum. HOLLAR restores the full set of
+ * toggles with the DCA + returns default.
+ */
+export function applyTargetAsset(state: WizardState, targetAsset: TargetAsset): WizardState {
+  if (targetVenue({ network: state.network, targetAsset }) === 'assetHub') {
+    return {
+      ...state,
+      targetAsset,
+      dcaEnabled: true,
+      returnsEnabled: false,
+      mode: 'setup',
+      dcaFrequencyBlocks: Math.max(
+        state.dcaFrequencyBlocks,
+        state.targetAsset === targetAsset
+          ? DCA_CONFIG.ASSET_HUB.MIN_TICK_BLOCKS
+          : DCA_CONFIG.ASSET_HUB.DEFAULT_TICK_BLOCKS,
+      ),
+      errors: withoutError(state.errors, 'combination'),
+    };
+  }
+  const dcaEnabled = true;
+  const returnsEnabled = true;
+  return {
+    ...state,
+    targetAsset,
+    dcaEnabled,
+    returnsEnabled,
+    mode: deriveProposalMode(dcaEnabled, returnsEnabled) ?? state.mode,
+  };
+}
+
+/**
  * Reducer
  */
 function wizardReducer(state: WizardState, action: WizardAction): WizardState {
@@ -282,7 +349,14 @@ function wizardReducer(state: WizardState, action: WizardAction): WizardState {
     case 'SET_ORIGIN':
       return { ...state, origin: action.payload };
 
+    case 'SET_TARGET_ASSET': {
+      if (state.targetAsset === action.payload) return state;
+      const nextState = applyTargetAsset(state, action.payload);
+      return { ...nextState, errors: validateAllFields(nextState) };
+    }
+
     case 'SET_DCA_ENABLED': {
+      if (isAssetHubTarget(state)) return state; // pinned on for dotUSD
       const dcaEnabled = action.payload;
       const mode = deriveProposalMode(dcaEnabled, state.returnsEnabled) ?? state.mode;
       const nextState = { ...state, dcaEnabled, mode };
@@ -295,6 +369,7 @@ function wizardReducer(state: WizardState, action: WizardAction): WizardState {
     }
 
     case 'SET_RETURNS_ENABLED': {
+      if (isAssetHubTarget(state)) return state; // no return leg for dotUSD
       const returnsEnabled = action.payload;
       const mode = deriveProposalMode(state.dcaEnabled, returnsEnabled) ?? state.mode;
       const nextState = { ...state, returnsEnabled, mode };
@@ -413,6 +488,10 @@ export function useWizardState() {
   }, [
     state.network,
     state.mode,
+    state.origin,
+    state.targetAsset,
+    state.dcaEnabled,
+    state.returnsEnabled,
     state.dotAmount,
     state.hollarAmountPerReturn,
     state.dcaFrequencyBlocks,
@@ -433,8 +512,14 @@ export function useWizardState() {
         return;
       }
 
+      const legs = legInputs(state);
+      const dca = hasDcaLeg(legs);
+      const returns = hasReturnLeg(legs);
+      const split = hasSplit(legs);
+      const hydration = targetVenue(legs) === 'hydration';
+
       // Gate: per-mode, ensure required inputs are non-empty.
-      if (state.mode !== 'return' && !state.dotAmount) return;
+      if (dca && !state.dotAmount) return;
       if (state.mode === 'return' && !state.hollarAmountPerReturn) return;
 
       try {
@@ -444,16 +529,19 @@ export function useWizardState() {
           network: state.network,
           mode: state.mode,
           origin: state.origin,
-          dotAmount: state.mode !== 'return' ? parseDotAmount(state.dotAmount) : undefined,
-          dcaFrequencyBlocks: state.mode !== 'return' ? state.dcaFrequencyBlocks : undefined,
-          dcaDurationDays: state.mode !== 'return' ? state.dcaDurationDays : undefined,
-          slippagePercent: state.mode !== 'return' ? state.slippagePercent : undefined,
+          targetAsset: state.targetAsset,
+          dotAmount: dca ? parseDotAmount(state.dotAmount) : undefined,
+          dcaFrequencyBlocks: dca ? state.dcaFrequencyBlocks : undefined,
+          dcaDurationDays: dca ? state.dcaDurationDays : undefined,
+          slippagePercent: dca && hydration ? state.slippagePercent : undefined,
           hollarAmountPerReturn:
-            state.mode === 'return' ? parseHollarAmount(state.hollarAmountPerReturn) : undefined,
-          returnFrequencyDays: state.mode !== 'setup' ? state.returnFrequencyDays : undefined,
-          numberOfReturns: state.mode !== 'setup' ? state.numberOfReturns : undefined,
-          treasurySplitPercent: state.mode !== 'setup' ? state.treasurySplitPercent : undefined,
-          salarySplitPercent: state.mode !== 'setup' ? 100 - state.treasurySplitPercent : undefined,
+            state.mode === 'return'
+              ? parseUnits(state.hollarAmountPerReturn, getTargetAsset(state.network, 'HOLLAR').decimals)
+              : undefined,
+          returnFrequencyDays: returns ? state.returnFrequencyDays : undefined,
+          numberOfReturns: returns ? state.numberOfReturns : undefined,
+          treasurySplitPercent: split ? state.treasurySplitPercent : undefined,
+          salarySplitPercent: split ? 100 - state.treasurySplitPercent : undefined,
         };
 
         const proposal = await buildDcaProposal(inputs, state.dotPriceUsd);
@@ -468,8 +556,10 @@ export function useWizardState() {
 
     return () => clearTimeout(timer);
   }, [
+    state.network,
     state.mode,
     state.origin,
+    state.targetAsset,
     state.dotAmount,
     state.hollarAmountPerReturn,
     state.dcaFrequencyBlocks,

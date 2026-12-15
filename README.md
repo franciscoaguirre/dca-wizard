@@ -4,10 +4,20 @@ A React application for creating governance proposals for Dollar Cost Averaging 
 
 ## Overview
 
-The DCA Wizard generates a referendum proposal that:
-1. Sends DOT from Polkadot treasury (Asset Hub) to Hydration
-2. Schedules a DCA to convert DOT to stablecoins on Hydration
-3. Periodically returns stables to Asset Hub with automatic 70/30 split to Fellowship treasury and salary accounts
+The DCA Wizard generates a referendum proposal that converts DOT into a stablecoin
+over time for the Polkadot Fellowship, from either the main Treasury or the
+Fellowship sub-treasury. Two targets are supported:
+
+- **HOLLAR (Hydration)** — sends DOT to the Fellowship Treasury's sovereign on
+  Hydration, schedules a `DCA.schedule` there, and periodically returns the HOLLAR
+  to Asset Hub with a configurable split to the Fellowship Treasury and Salary accounts.
+- **dotUSD (Asset Hub)** — dotUSD (pallet-assets id 7873) is not listed on
+  Hydration, so the DCA runs as periodic swaps on Asset Hub's DOT/dotUSD
+  AssetConversion pool. A task on the Collectives scheduler sends one XCM per tick
+  that swaps as the Fellowship Treasury account and pays the dotUSD straight to the
+  Treasury and Salary accounts; there is no return leg. Each swap's minimum output
+  is fixed at proposal time (50% below the pool price), and the per-tick size is
+  capped relative to the pool's DOT reserve.
 
 ## Features
 
@@ -15,10 +25,10 @@ The DCA Wizard generates a referendum proposal that:
 - **Network Support**: Both Polkadot mainnet and Paseo testnet
 - **Configurable Parameters**:
   - DOT amount allocation
-  - Stablecoin selection (USDT, USDC, or both)
+  - Target stablecoin (HOLLAR on Hydration, dotUSD on Asset Hub)
   - DCA frequency and duration
-  - Slippage tolerance
-  - Return schedule and split ratios
+  - Slippage tolerance (Hydration) / pool-depth gating (Asset Hub)
+  - Return schedule (HOLLAR) and beneficiary split ratios
 - **Real-time Validation**: Form validation with instant feedback
 - **Proposal Preview**: Detailed review of the complete strategy before submission
 - **Automatic Calculations**: Estimates trades, output, and fees
@@ -84,7 +94,7 @@ npm run build
 All network-specific constants are defined in `src/api/constants.ts`:
 
 - **Parachain IDs**: Asset Hub (1000), Hydration (2034), Collectives (1001)
-- **Asset IDs**: Different IDs for DOT, USDT, USDC on each chain
+- **Asset IDs**: DOT, USDT, USDC and dotUSD (7873) on Asset Hub; DOT and HOLLAR (222) on Hydration; `TARGET_ASSETS` maps each target to its venue and decimals
 - **Account Addresses**: Treasury, Fellowship Treasury, Fellowship Salary
 - **Timing**: Block time (6s), blocks per day (14,400)
 
@@ -152,12 +162,21 @@ Default DCA parameters in `src/api/constants.ts`:
 ### High-Level Flow
 
 ```
+HOLLAR (Hydration)
 Governance Proposal (Referendum)
 └─> Utility.batch_all [
-      1. Treasury Spend: DOT → Hydration
-      2. Schedule DCA: DOT → Stables (USDT/USDC)
-      3. Schedule Periodic Returns: Stables → Asset Hub (split 70/30)
+      1. Treasury Spend: DOT → Fellowship Treasury account on Asset Hub (treasury origin only)
+      2. Setup: DOT → Hydration + DCA.schedule (DOT → HOLLAR) in one XCM
+      3. Schedule Periodic Returns: HOLLAR → Asset Hub (split 70/30)
     ]
+
+dotUSD (Asset Hub)
+Governance Proposal (Referendum)
+└─> [Treasury Spend (treasury origin only)] +
+    Scheduler.schedule_after(periodic) → PolkadotXcm.send(Asset Hub,
+      [AliasOrigin(FT pallet), UnpaidExecution,
+       Transact(batch_all[swap DOT → dotUSD to Treasury, swap DOT → dotUSD to Salary]),
+       ExpectTransactStatus(Success)])
 ```
 
 ### Detailed Operations

@@ -51,8 +51,8 @@ export function DcaWizard() {
           </h1>
           <p className="mt-3 text-base text-secondary max-w-2xl">
             Choose an origin, configure the DCA, and set a destination — a single
-            referendum that converts DOT to HOLLAR over time and returns it to the
-            Fellowship.
+            referendum that converts DOT to a stablecoin over time and delivers it
+            to the Fellowship.
           </p>
         </header>
 

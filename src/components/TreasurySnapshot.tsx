@@ -1,6 +1,6 @@
 /**
  * Treasury & Salary on-chain balance snapshot.
- * Shows live DOT/USDT/USDC/HOLLAR balances on Asset Hub for both accounts.
+ * Shows live DOT/USDT/USDC/dotUSD/HOLLAR balances on Asset Hub for both accounts.
  */
 
 import { Card, CardContent } from './ui/card';
@@ -11,6 +11,7 @@ const ASSET_ROWS: Array<{ key: keyof AccountBalances; label: string; decimals: n
   { key: 'dot', label: 'DOT', decimals: DECIMALS.DOT },
   { key: 'usdt', label: 'USDT', decimals: DECIMALS.USDT },
   { key: 'usdc', label: 'USDC', decimals: DECIMALS.USDC },
+  { key: 'dotusd', label: 'dotUSD', decimals: DECIMALS.DOTUSD },
   { key: 'hollar', label: 'HOLLAR', decimals: DECIMALS.HOLLAR },
 ];
 

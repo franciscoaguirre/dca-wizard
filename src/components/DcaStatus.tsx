@@ -1,26 +1,21 @@
 /**
  * Ongoing Fellowship DCA status.
  * Surfaces live DOT→HOLLAR schedules on Hydration owned by the Fellowship Treasury
- * sovereign, and scheduled cash-out return messages on Collectives.
+ * sovereign, and the periodic tasks on Collectives: HOLLAR cash-out returns and
+ * dotUSD swap ticks on Asset Hub.
  */
 
 import { Card, CardContent } from './ui/card';
 import {
   useFellowshipDcaStatus,
   type HydrationDcaStatus,
-  type CollectivesReturnStatus,
+  type CollectivesScheduleStatus,
+  type CollectivesScheduledTask,
 } from '../api/dca-status';
-import { DECIMALS, TIMING } from '../api/constants';
+import { DECIMALS, TIMING, formatShort } from '../api/constants';
 
-function formatAmount(amount: bigint, decimals: number): string {
-  const divisor = 10n ** BigInt(decimals);
-  const whole = (amount / divisor).toLocaleString();
-  const frac = (amount % divisor).toString().padStart(decimals, '0').slice(0, 2);
-  return `${whole}.${frac}`;
-}
-
-const formatDot = (amount: bigint) => formatAmount(amount, DECIMALS.DOT);
-const formatHollar = (amount: bigint) => formatAmount(amount, DECIMALS.HOLLAR);
+const formatDot = (amount: bigint) => formatShort(amount, DECIMALS.DOT);
+const formatHollar = (amount: bigint) => formatShort(amount, DECIMALS.HOLLAR);
 
 /** Human "~N min / hr / days" from a block delta, using the chain block time. */
 function formatBlockDelta(blocks: number): string {
@@ -34,7 +29,7 @@ export function DcaStatus({ bare = false }: { bare?: boolean }) {
   const { hydration, collectives, loading, error } = useFellowshipDcaStatus('polkadot');
 
   const active =
-    (hydration?.schedules.length ?? 0) > 0 || (collectives?.returns.length ?? 0) > 0;
+    (hydration?.schedules.length ?? 0) > 0 || (collectives?.tasks.length ?? 0) > 0;
   const dcaIds = hydration?.schedules.map((s) => s.id) ?? [];
 
   const body = (
@@ -131,57 +126,79 @@ function HydrationColumn({
   );
 }
 
+/** Total future runs across tasks: a periodic task is one agenda entry but `remaining` runs. */
+function countRuns(tasks: CollectivesScheduledTask[]): number {
+  return tasks.reduce((n, task) => n + (task.remaining ?? 1), 0);
+}
+
+function NextRun({ task, currentBlock }: { task: CollectivesScheduledTask; currentBlock: number }) {
+  const blocksAway = task.block - currentBlock;
+  return (
+    <p className="text-tertiary tabular-nums">
+      next at block {task.block.toLocaleString()}
+      {blocksAway > 0 ? ` (${formatBlockDelta(blocksAway)})` : ''}
+      {task.periodBlocks != null ? ` · every ${formatBlockDelta(task.periodBlocks)}` : ''}
+    </p>
+  );
+}
+
 function CollectivesColumn({
   status,
   hollarAccumulated,
   loading,
 }: {
-  status: CollectivesReturnStatus | null;
+  status: CollectivesScheduleStatus | null;
   hollarAccumulated: bigint | null;
   loading: boolean;
 }) {
+  const returns = status?.returns ?? [];
+  const swaps = status?.swaps ?? [];
+  const swapRuns = countRuns(swaps);
+  const returnRuns = countRuns(returns);
+
   return (
-    <ColumnShell title="Collectives — scheduled returns">
+    <ColumnShell title="Collectives — scheduled tasks">
       {loading && !status ? (
         <Skeleton />
       ) : (
-        <div className="text-sm text-secondary space-y-2">
-          {hollarAccumulated != null && (
-            <p className="tabular-nums">
-              <span className="text-primary font-medium">
-                {formatHollar(hollarAccumulated)} HOLLAR
-              </span>{' '}
-              accumulated · cashed out next return
-            </p>
-          )}
-          {!status || status.returns.length === 0 ? (
-            <p className="text-secondary">No scheduled returns</p>
-          ) : (
-            (() => {
-              const next = status.returns[0];
-              const blocksAway = next.block - status.currentBlock;
-              // A periodic task is one agenda entry but `remaining` future runs;
-              // a one-off task is a single cash-out. Sum to get the true count.
-              const totalCashouts = status.returns.reduce(
-                (n, r) => n + (r.remaining ?? 1),
-                0,
-              );
-              return (
-                <div className="space-y-0.5">
-                  <p className="text-primary font-medium">
-                    {totalCashouts} scheduled cash-out{totalCashouts === 1 ? '' : 's'}
-                  </p>
-                  <p className="text-tertiary tabular-nums">
-                    next at block {next.block.toLocaleString()}
-                    {blocksAway > 0 ? ` (${formatBlockDelta(blocksAway)})` : ''}
-                    {next.periodBlocks != null
-                      ? ` · every ${formatBlockDelta(next.periodBlocks)}`
-                      : ''}
-                  </p>
-                </div>
-              );
-            })()
-          )}
+        <div className="text-sm text-secondary space-y-3">
+          <div className="space-y-0.5">
+            {hollarAccumulated != null && (
+              <p className="tabular-nums">
+                <span className="text-primary font-medium">
+                  {formatHollar(hollarAccumulated)} HOLLAR
+                </span>{' '}
+                accumulated · cashed out next return
+              </p>
+            )}
+            {returns.length === 0 ? (
+              <p className="text-secondary">No scheduled returns</p>
+            ) : (
+              <>
+                <p className="text-primary font-medium">
+                  {returnRuns} scheduled cash-out{returnRuns === 1 ? '' : 's'}
+                </p>
+                <NextRun task={returns[0]} currentBlock={status!.currentBlock} />
+              </>
+            )}
+          </div>
+
+          <div className="space-y-0.5">
+            {swaps.length === 0 ? (
+              <p className="text-secondary">No scheduled Asset Hub swaps</p>
+            ) : (
+              <>
+                <p className="text-primary font-medium tabular-nums">
+                  {formatDot(swaps[0].swap!.dotPerTick)} DOT → {swaps[0].swap!.asset ?? 'stable'}
+                  <span className="text-tertiary font-normal"> on Asset Hub</span>
+                </p>
+                <p className="text-tertiary">
+                  {swapRuns} swap{swapRuns === 1 ? '' : 's'} left · proceeds show in the balances above
+                </p>
+                <NextRun task={swaps[0]} currentBlock={status!.currentBlock} />
+              </>
+            )}
+          </div>
         </div>
       )}
     </ColumnShell>

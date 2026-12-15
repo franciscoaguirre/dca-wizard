@@ -1,28 +1,44 @@
 /**
  * Main Governance Proposal Builder
  *
- * Emits one of:
+ * HOLLAR (Hydration venue) emits one of:
  *   - setup  : single `PolkadotXcm.send → Asset Hub` call (combined V5 transfer +
  *              DCA.schedule Transact in one inbound XCM on Hydration)
  *   - return : single `Scheduler.schedule_after(periodic) → PolkadotXcm.send → AH`
  *              call (return XCM per cycle: AH → Hydration → AH)
  *   - both   : `Utility.batch_all` of [setup, return-scheduler] (2 calls)
  *
+ * dotUSD (Asset Hub venue) always emits a single
+ *   `Scheduler.schedule_after(periodic) → PolkadotXcm.send → AH` call whose XCM
+ *   Transacts an AssetConversion swap as the FT account on every tick, paying the
+ *   proceeds straight to the beneficiaries. No setup XCM, no return leg.
+ *
  * The treasury origin wraps those same Collectives calls for an Asset Hub Root
  * referendum: a Treasury transfer plus `PolkadotXcm.send(Collectives,
  * Transact(Superuser, dispatch_as(Architects, <call>)))` — see encodeTreasuryBatchCall.
  *
- * Custody account on Hydration is the Fellowship Treasury pallet sovereign — same
- * entity as the FT pallet on Collectives (and as the AliasOrigin target on AH) —
- * for both proposal origins.
+ * Custody: for HOLLAR the DOT moves to the Fellowship Treasury pallet sovereign on
+ * Hydration — same entity as the FT pallet on Collectives (and as the AliasOrigin
+ * target on AH) — for both proposal origins. For dotUSD the DOT stays in the FT
+ * account on Asset Hub and each tick draws from its general balance.
  */
 
-import type { NetworkType, ProposalMode, ProposalOrigin } from '../api/constants';
+import type {
+  NetworkType,
+  ProposalMode,
+  ProposalOrigin,
+  TargetAsset,
+  Venue,
+} from '../api/constants';
 import {
   DEFAULTS,
+  DCA_CONFIG,
+  VALIDATION,
   PER_HOP_FEE_PLANCK,
+  COLLECTIVES_DELIVERY_FEE_PLANCK,
   daysToBlocks,
   getParachainId,
+  getTargetAsset,
   ACCOUNTS,
 } from '../api/constants';
 import { XcmVersionedLocation, MultiAddress } from '@polkadot-api/descriptors';
@@ -31,6 +47,7 @@ import { getAssetHubApi } from '../api/clients/dotAh';
 import {
   buildSetupXcm,
   buildPeriodicReturnXcm,
+  buildSwapTickXcm,
   buildSuperuserTransactXcm,
   parachainLocationV5,
 } from './xcm-messages';
@@ -40,21 +57,32 @@ import {
   calculateDotPerTrade,
   encodeDcaScheduleCall,
   calculateDcaParams,
-  estimateHollarFromDot,
+  estimateStableFromDot,
 } from './dca-setup';
 import {
   calculatePeriodicReturnParams,
   calculateRateBasedHollarPerReturn,
 } from './periodic-return';
+import {
+  quoteDotForDotUsd,
+  getDotUsdPoolReserves,
+  calculateSwapTickLegs,
+  encodeSwapTickCall,
+  calculateSwapSchedule,
+  tickShareOfPoolBps,
+} from './asset-hub-swap';
 
 /**
  * User Input Parameters for DCA Wizard.
  *
- * Per-mode required fields:
+ * Per-mode required fields (HOLLAR):
  *   - setup  / both: dotAmount, dcaFrequencyBlocks, dcaDurationDays, slippagePercent
  *   - return / both: returnFrequencyDays, numberOfReturns, treasurySplitPercent, salarySplitPercent
  *   - return only:   hollarAmountPerReturn (HOLLAR sitting on the FT sovereign on
  *                    Hydration to divide across returns)
+ *
+ * dotUSD (mode is always 'setup'): dotAmount, dcaFrequencyBlocks, dcaDurationDays,
+ *   treasurySplitPercent, salarySplitPercent. Slippage and return fields unused.
  */
 export interface DcaWizardInputs {
   network: NetworkType;
@@ -62,6 +90,8 @@ export interface DcaWizardInputs {
   // Which treasury funds the DCA + which referendum authorizes it. Defaults to
   // 'fellowship' (the original Collectives Architects flow) when unset.
   origin?: ProposalOrigin;
+  // Stablecoin to buy. Defaults to 'HOLLAR' (the original Hydration flow) when unset.
+  targetAsset?: TargetAsset;
 
   // Setup-mode inputs
   dotAmount?: bigint;
@@ -75,6 +105,40 @@ export interface DcaWizardInputs {
   numberOfReturns?: number;
   treasurySplitPercent?: number;
   salarySplitPercent?: number;
+}
+
+type LegInputs = Pick<DcaWizardInputs, 'network' | 'mode' | 'targetAsset'>;
+
+/** The target asset, defaulting to HOLLAR for inputs built before the field existed. */
+export function resolveTargetAsset(inputs: Pick<DcaWizardInputs, 'targetAsset'>): TargetAsset {
+  return inputs.targetAsset ?? 'HOLLAR';
+}
+
+/** Where the trades execute for these inputs. */
+export function targetVenue(inputs: Pick<DcaWizardInputs, 'network' | 'targetAsset'>): Venue {
+  return getTargetAsset(inputs.network, resolveTargetAsset(inputs)).venue;
+}
+
+/** The proposal includes a DCA (setup XCM on Hydration, or swap ticks on Asset Hub). */
+export function hasDcaLeg(inputs: Pick<DcaWizardInputs, 'mode'>): boolean {
+  return inputs.mode !== 'return';
+}
+
+/** The proposal includes Hydration → Asset Hub return cycles (HOLLAR only). */
+export function hasReturnLeg(inputs: LegInputs): boolean {
+  return inputs.mode !== 'setup' && targetVenue(inputs) === 'hydration';
+}
+
+/** The treasury / salary split applies: on every return (HOLLAR) or every tick (dotUSD). */
+export function hasSplit(inputs: LegInputs): boolean {
+  return hasReturnLeg(inputs) || targetVenue(inputs) === 'assetHub';
+}
+
+/** Minimum DCA frequency for the venue: Hydration DCA blocks vs Collectives scheduler ticks. */
+export function minFrequencyBlocks(venue: Venue): number {
+  return venue === 'assetHub'
+    ? DCA_CONFIG.ASSET_HUB.MIN_TICK_BLOCKS
+    : VALIDATION.MIN_DCA_FREQUENCY_BLOCKS;
 }
 
 /**
@@ -95,13 +159,18 @@ export function deriveProposalMode(
  * Calculated values and estimates
  */
 export interface DcaCalculations {
+  targetAsset: TargetAsset;
   totalTrades: number;             // 0 when return-only
   dotPerTrade: bigint;             // 0n when return-only
-  estimatedHollarTotal: bigint;    // 0n when return-only
-  estimatedHollarPerReturn: bigint;
+  estimatedStableTotal: bigint;    // 0n when return-only; base units of targetAsset
+  estimatedStablePerReturn: bigint; // HOLLAR only; 0n for dotUSD
   totalDurationBlocks: number;     // 0 when return-only
-  sovereignAccount: string;        // FT pallet sovereign on Hydration
+  sovereignAccount: string;        // FT pallet sovereign on Hydration (HOLLAR) / FT account on AH (dotUSD)
   feeEstimate: bigint;
+  // Asset Hub venue only — null for HOLLAR.
+  quotePerTrade: bigint | null;    // pool quote for one full tick, fees included
+  minOutPerTrade: bigint | null;   // sum of the per-leg amount_out_min floors
+  poolDotReserve: bigint | null;   // DOT side of the pool at build time
 }
 
 /**
@@ -117,7 +186,8 @@ export interface DcaProposal {
   };
 }
 
-// DOT buffer added to the treasury spend to cover the setup XCM hop fees.
+// DOT buffer added to the treasury spend to cover the setup XCM hop fees (HOLLAR)
+// or keep-alive headroom on the FT account (dotUSD).
 const SETUP_FEE_BUFFER_PLANCK = PER_HOP_FEE_PLANCK * 2n;
 
 // ---------------------------------------------------------------------------
@@ -126,14 +196,22 @@ const SETUP_FEE_BUFFER_PLANCK = PER_HOP_FEE_PLANCK * 2n;
 
 /**
  * Conservative DOT fee estimate (with buffer) for the proposal.
- *   - setup hop count: 2 (AH outer + Hydration inner)
- *   - return hop count per cycle: 3 (AH outer + Hydration inner + AH inner)
+ *   - Hydration setup hop count: 2 (AH outer + Hydration inner)
+ *   - Hydration return hop count per cycle: 3 (AH outer + Hydration inner + AH inner)
+ *   - Asset Hub swap: one Collectives delivery fee per tick; execution is unpaid
  */
-function calculateFeeEstimate(mode: ProposalMode, numberOfReturns: number): bigint {
-  let hops = 0n;
-  if (mode !== 'return') hops += 2n;
-  if (mode !== 'setup') hops += 3n * BigInt(numberOfReturns);
+function calculateFeeEstimate(
+  inputs: LegInputs,
+  numberOfReturns: number,
+  totalTrades: number,
+): bigint {
   const buffer = BigInt(DEFAULTS.FEE_BUFFER_PERCENT);
+  if (targetVenue(inputs) === 'assetHub') {
+    return (COLLECTIVES_DELIVERY_FEE_PLANCK * BigInt(totalTrades) * (100n + buffer)) / 100n;
+  }
+  let hops = 0n;
+  if (hasDcaLeg(inputs)) hops += 2n;
+  if (hasReturnLeg(inputs)) hops += 3n * BigInt(numberOfReturns);
   return (PER_HOP_FEE_PLANCK * hops * (100n + buffer)) / 100n;
 }
 
@@ -143,28 +221,42 @@ function calculateFeeEstimate(mode: ProposalMode, numberOfReturns: number): bigi
 
 function validateInputs(inputs: DcaWizardInputs): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
-  const mode = inputs.mode;
+  const venue = targetVenue(inputs);
 
-  if (mode !== 'return') {
+  if (venue === 'assetHub' && inputs.mode !== 'setup') {
+    errors.push('dotUSD proposals schedule swaps only (no return leg)');
+  }
+
+  if (hasDcaLeg(inputs)) {
     if (!inputs.dotAmount || inputs.dotAmount <= 0n) {
       errors.push('DOT amount must be greater than 0');
     }
-    if (!inputs.dcaFrequencyBlocks || inputs.dcaFrequencyBlocks < 10) {
-      errors.push('DCA frequency must be at least 10 blocks');
+    const minFrequency = minFrequencyBlocks(venue);
+    if (!inputs.dcaFrequencyBlocks || inputs.dcaFrequencyBlocks < minFrequency) {
+      errors.push(`DCA frequency must be at least ${minFrequency} blocks`);
     }
     if (!inputs.dcaDurationDays || inputs.dcaDurationDays <= 0) {
       errors.push('DCA duration must be greater than 0 days');
     }
     if (
-      inputs.slippagePercent === undefined ||
-      inputs.slippagePercent < 0.1 ||
-      inputs.slippagePercent > 10
+      venue === 'hydration' &&
+      (inputs.slippagePercent === undefined ||
+        inputs.slippagePercent < 0.1 ||
+        inputs.slippagePercent > 10)
     ) {
       errors.push('Slippage must be between 0.1% and 10%');
     }
+    if (venue === 'assetHub' && inputs.dcaFrequencyBlocks && inputs.dcaDurationDays) {
+      const totalTrades = calculateTotalTrades(inputs.dcaDurationDays, inputs.dcaFrequencyBlocks);
+      if (totalTrades > DCA_CONFIG.ASSET_HUB.MAX_TICKS) {
+        errors.push(
+          `Too many swap ticks (${totalTrades.toLocaleString()}); the maximum is ${DCA_CONFIG.ASSET_HUB.MAX_TICKS.toLocaleString()}. Lower the frequency or shorten the duration.`,
+        );
+      }
+    }
   }
 
-  if (mode !== 'setup') {
+  if (hasSplit(inputs)) {
     if (
       inputs.treasurySplitPercent === undefined ||
       inputs.treasurySplitPercent < 0 ||
@@ -172,6 +264,9 @@ function validateInputs(inputs: DcaWizardInputs): { valid: boolean; errors: stri
     ) {
       errors.push('Treasury split must be between 0% and 100%');
     }
+  }
+
+  if (hasReturnLeg(inputs)) {
     if (!inputs.returnFrequencyDays || inputs.returnFrequencyDays <= 0) {
       errors.push('Return frequency must be greater than 0 days');
     }
@@ -180,7 +275,7 @@ function validateInputs(inputs: DcaWizardInputs): { valid: boolean; errors: stri
     }
   }
 
-  if (mode === 'return') {
+  if (inputs.mode === 'return') {
     if (!inputs.hollarAmountPerReturn || inputs.hollarAmountPerReturn <= 0n) {
       errors.push('HOLLAR per return must be greater than 0');
     }
@@ -189,11 +284,13 @@ function validateInputs(inputs: DcaWizardInputs): { valid: boolean; errors: stri
   return { valid: errors.length === 0, errors };
 }
 
-function generateWarnings(inputs: DcaWizardInputs): string[] {
+function generateWarnings(inputs: DcaWizardInputs, calculations: DcaCalculations): string[] {
   const warnings: string[] = [];
+  const venue = targetVenue(inputs);
+  const symbol = getTargetAsset(inputs.network, resolveTargetAsset(inputs)).symbol;
 
-  if (inputs.mode !== 'return') {
-    if ((inputs.dcaFrequencyBlocks ?? 0) < 100) {
+  if (hasDcaLeg(inputs)) {
+    if (venue === 'hydration' && (inputs.dcaFrequencyBlocks ?? 0) < 100) {
       warnings.push(
         'DCA frequency is very high. This may result in higher fees relative to trade size.'
       );
@@ -204,12 +301,29 @@ function generateWarnings(inputs: DcaWizardInputs): string[] {
         'This is a large DOT amount. Consider testing with smaller amounts first on Paseo testnet.'
       );
     }
-    if ((inputs.slippagePercent ?? 0) > 5) {
+    if (venue === 'hydration' && (inputs.slippagePercent ?? 0) > 5) {
       warnings.push('High slippage tolerance may result in unfavorable trade execution.');
     }
-    warnings.push(
-      'Estimates assume current DOT price. Actual HOLLAR amounts will vary with market prices.'
-    );
+    if (venue === 'assetHub') {
+      warnings.push(
+        `Each swap's minimum ${symbol} output is fixed at proposal time (${DCA_CONFIG.PRICE_DECLINE_BUFFER_PERCENT}% below today's pool price). Ticks skip and retry next period while the pool pays less than that.`,
+      );
+      warnings.push(
+        'Ticks draw DOT from the Fellowship Treasury account on Asset Hub; the amount is not set aside. Spending that DOT elsewhere makes later ticks fail.',
+      );
+      if (calculations.poolDotReserve != null) {
+        const shareBps = tickShareOfPoolBps(calculations.dotPerTrade, calculations.poolDotReserve);
+        if (shareBps > DCA_CONFIG.ASSET_HUB.WARN_TICK_BPS_OF_POOL) {
+          warnings.push(
+            `Each tick is ${(shareBps / 100).toFixed(2)}% of the pool's DOT reserve. Larger ticks are easier to sandwich; consider a higher frequency or a smaller amount.`,
+          );
+        }
+      }
+    } else {
+      warnings.push(
+        `Estimates assume current DOT price. Actual ${symbol} amounts will vary with market prices.`
+      );
+    }
   }
 
   return warnings;
@@ -219,40 +333,82 @@ function generateWarnings(inputs: DcaWizardInputs): string[] {
 // Build / encode
 // ---------------------------------------------------------------------------
 
+function invalidProposal(inputs: DcaWizardInputs, errors: string[]): DcaProposal {
+  return {
+    inputs,
+    calculations: {} as DcaCalculations,
+    validation: { valid: false, errors, warnings: [] },
+  };
+}
+
 export async function buildDcaProposal(
   inputs: DcaWizardInputs,
   dotPriceInUsd: number,
 ): Promise<DcaProposal> {
   const validation = validateInputs(inputs);
   if (!validation.valid) {
-    return {
-      inputs,
-      calculations: {} as DcaCalculations,
-      validation: { valid: false, errors: validation.errors, warnings: [] },
-    };
+    return invalidProposal(inputs, validation.errors);
   }
 
-  const sovereignAccount = await getFellowshipTreasurySovereignOnHydration(inputs.network);
+  const targetAsset = resolveTargetAsset(inputs);
+  const venue = targetVenue(inputs);
+  const assetInfo = getTargetAsset(inputs.network, targetAsset);
 
-  const mode = inputs.mode;
+  const sovereignAccount =
+    venue === 'assetHub'
+      ? ACCOUNTS.FELLOWSHIP_TREASURY
+      : await getFellowshipTreasurySovereignOnHydration(inputs.network);
+
   const numberOfReturns = inputs.numberOfReturns ?? 0;
 
   let totalTrades = 0;
   let dotPerTrade = 0n;
   let totalDurationBlocks = 0;
-  let estimatedHollarTotal = 0n;
+  let estimatedStableTotal = 0n;
+  let quotePerTrade: bigint | null = null;
+  let minOutPerTrade: bigint | null = null;
+  let poolDotReserve: bigint | null = null;
 
-  if (mode !== 'return') {
+  if (hasDcaLeg(inputs)) {
     totalTrades = calculateTotalTrades(inputs.dcaDurationDays!, inputs.dcaFrequencyBlocks!);
     dotPerTrade = calculateDotPerTrade(inputs.dotAmount!, totalTrades);
     totalDurationBlocks = daysToBlocks(inputs.dcaDurationDays!);
-    estimatedHollarTotal = estimateHollarFromDot(inputs.dotAmount!, dotPriceInUsd);
+
+    if (venue === 'assetHub') {
+      // Pool-based estimate and floor; the quote is a safety parameter, so there is
+      // no off-chain fallback — a failed quote fails the build.
+      const [reserves, legs] = await Promise.all([
+        getDotUsdPoolReserves(inputs.network),
+        calculateSwapTickLegs(
+          dotPerTrade,
+          inputs.treasurySplitPercent!,
+          (amountIn) => quoteDotForDotUsd(inputs.network, amountIn),
+        ),
+      ]);
+      poolDotReserve = reserves.dot;
+      quotePerTrade = await quoteDotForDotUsd(inputs.network, dotPerTrade);
+      minOutPerTrade = legs.reduce((sum, leg) => sum + leg.amountOutMin, 0n);
+      estimatedStableTotal = quotePerTrade * BigInt(totalTrades);
+
+      const shareBps = tickShareOfPoolBps(dotPerTrade, poolDotReserve);
+      if (shareBps > DCA_CONFIG.ASSET_HUB.MAX_TICK_BPS_OF_POOL) {
+        return invalidProposal(inputs, [
+          `Each tick would be ${(shareBps / 100).toFixed(2)}% of the pool's DOT reserve (max ${DCA_CONFIG.ASSET_HUB.MAX_TICK_BPS_OF_POOL / 100}%). Increase the frequency or reduce the DOT amount.`,
+        ]);
+      }
+    } else {
+      estimatedStableTotal = estimateStableFromDot(
+        inputs.dotAmount!,
+        dotPriceInUsd,
+        assetInfo.decimals,
+      );
+    }
   }
 
-  let estimatedHollarPerReturn = 0n;
-  if (mode !== 'setup') {
-    if (mode === 'return') {
-      estimatedHollarPerReturn =
+  let estimatedStablePerReturn = 0n;
+  if (hasReturnLeg(inputs)) {
+    if (inputs.mode === 'return') {
+      estimatedStablePerReturn =
         numberOfReturns > 0
           ? (inputs.hollarAmountPerReturn ?? 0n)
           : 0n;
@@ -260,28 +416,32 @@ export async function buildDcaProposal(
       // Match per-return amount to the DCA accumulation rate over one return
       // period. If numberOfReturns × returnPeriod exceeds totalDuration, the
       // total requested across returns will exceed the accumulated HOLLAR,
-      // which the UI can detect by comparing total vs. estimatedHollarTotal.
-      estimatedHollarPerReturn = calculateRateBasedHollarPerReturn(
-        estimatedHollarTotal,
+      // which the UI can detect by comparing total vs. estimatedStableTotal.
+      estimatedStablePerReturn = calculateRateBasedHollarPerReturn(
+        estimatedStableTotal,
         inputs.returnFrequencyDays!,
         totalDurationBlocks,
       );
     }
   }
 
-  const feeEstimate = calculateFeeEstimate(mode, numberOfReturns);
+  const feeEstimate = calculateFeeEstimate(inputs, numberOfReturns, totalTrades);
 
   const calculations: DcaCalculations = {
+    targetAsset,
     totalTrades,
     dotPerTrade,
-    estimatedHollarTotal,
-    estimatedHollarPerReturn,
+    estimatedStableTotal,
+    estimatedStablePerReturn,
     totalDurationBlocks,
     sovereignAccount,
     feeEstimate,
+    quotePerTrade,
+    minOutPerTrade,
+    poolDotReserve,
   };
 
-  const warnings = generateWarnings(inputs);
+  const warnings = generateWarnings(inputs, calculations);
 
   return {
     inputs,
@@ -292,11 +452,12 @@ export async function buildDcaProposal(
 
 /**
  * Build the Collectives-side calls that carry the Fellowship's authority:
- *   - setup / both: `PolkadotXcm.send(Asset Hub, setup XCM)`
- *   - both / return: `Scheduler.schedule_after(periodic, PolkadotXcm.send(AH, return XCM))`
+ *   - HOLLAR setup / both: `PolkadotXcm.send(Asset Hub, setup XCM)`
+ *   - HOLLAR both / return: `Scheduler.schedule_after(periodic, PolkadotXcm.send(AH, return XCM))`
+ *   - dotUSD:               `Scheduler.schedule_after(periodic, PolkadotXcm.send(AH, swap-tick XCM))`
  * They dispatch with the Architects origin either directly from a Collectives
  * referendum (fellowship path) or via `dispatch_as` from a Superuser Transact
- * (treasury path), so both paths share the same bytes and the same FT-pallet custody.
+ * (treasury path), so both paths share the same bytes and the same FT custody.
  */
 async function buildFellowshipTxs(proposal: DcaProposal, dotPriceInUsd: number) {
   const network = proposal.inputs.network;
@@ -305,23 +466,24 @@ async function buildFellowshipTxs(proposal: DcaProposal, dotPriceInUsd: number) 
     parachainLocationV5(getParachainId(network, 'ASSET_HUB')),
   );
 
-  const mode = proposal.inputs.mode;
+  const inputs = proposal.inputs;
   type Tx = ReturnType<typeof collectivesApi.tx.PolkadotXcm.send>;
 
   const buildSetupTx = async (): Promise<Tx> => {
     const dotPerTrade = proposal.calculations.dotPerTrade;
+    const hollarDecimals = getTargetAsset(network, 'HOLLAR').decimals;
     const dcaParams = calculateDcaParams(
       network,
       proposal.calculations.sovereignAccount,
-      proposal.inputs.dcaFrequencyBlocks!,
-      proposal.inputs.slippagePercent!,
+      inputs.dcaFrequencyBlocks!,
+      inputs.slippagePercent!,
       dotPerTrade,
-      estimateHollarFromDot(dotPerTrade, dotPriceInUsd),
+      estimateStableFromDot(dotPerTrade, dotPriceInUsd, hollarDecimals),
     );
     const dcaCallEncoded = await encodeDcaScheduleCall(network, dcaParams);
     const setupXcm = buildSetupXcm(
       network,
-      proposal.inputs.dotAmount!,
+      inputs.dotAmount!,
       PER_HOP_FEE_PLANCK,
       dcaCallEncoded,
     );
@@ -333,16 +495,16 @@ async function buildFellowshipTxs(proposal: DcaProposal, dotPriceInUsd: number) 
 
   const buildReturnTx = (): Tx => {
     const periodicReturnParams = calculatePeriodicReturnParams(
-      proposal.inputs.returnFrequencyDays!,
-      proposal.inputs.numberOfReturns!,
-      proposal.calculations.estimatedHollarPerReturn,
+      inputs.returnFrequencyDays!,
+      inputs.numberOfReturns!,
+      proposal.calculations.estimatedStablePerReturn,
     );
     const returnXcm = buildPeriodicReturnXcm(
       network,
       periodicReturnParams.hollarAmountPerReturn,
       PER_HOP_FEE_PLANCK,
       PER_HOP_FEE_PLANCK,
-      proposal.inputs.treasurySplitPercent!,
+      inputs.treasurySplitPercent!,
     );
     const returnSendCall = collectivesApi.tx.PolkadotXcm.send({
       dest: assetHubDest,
@@ -359,10 +521,37 @@ async function buildFellowshipTxs(proposal: DcaProposal, dotPriceInUsd: number) 
     }) as Tx;
   };
 
-  const txCalls: Tx[] = await Promise.all([
-    mode !== 'return' ? buildSetupTx() : null,
-    mode !== 'setup' ? buildReturnTx() : null,
-  ]).then((arr) => arr.filter((tx): tx is Tx => tx !== null));
+  const buildSwapScheduleTx = async (): Promise<Tx> => {
+    const legs = await calculateSwapTickLegs(
+      proposal.calculations.dotPerTrade,
+      inputs.treasurySplitPercent!,
+      (amountIn) => quoteDotForDotUsd(network, amountIn),
+    );
+    const swapCallEncoded = await encodeSwapTickCall(network, legs);
+    const tickXcm = buildSwapTickXcm(network, swapCallEncoded);
+    const tickSendCall = collectivesApi.tx.PolkadotXcm.send({
+      dest: assetHubDest,
+      message: tickXcm,
+    });
+    const schedule = calculateSwapSchedule(
+      inputs.dcaFrequencyBlocks!,
+      proposal.calculations.totalTrades,
+    );
+    return collectivesApi.tx.Scheduler.schedule_after({
+      after: schedule.initialDelayBlocks,
+      maybe_periodic: [schedule.periodBlocks, schedule.repetitions] as [number, number],
+      priority: 128,
+      call: tickSendCall.decodedCall,
+    }) as Tx;
+  };
+
+  const txCalls: Tx[] =
+    targetVenue(inputs) === 'assetHub'
+      ? [await buildSwapScheduleTx()]
+      : await Promise.all([
+          hasDcaLeg(inputs) ? buildSetupTx() : null,
+          hasReturnLeg(inputs) ? buildReturnTx() : null,
+        ]).then((arr) => arr.filter((tx): tx is Tx => tx !== null));
 
   return { collectivesApi, txCalls };
 }
@@ -403,8 +592,8 @@ export async function encodeBatchCall(
  * Collectives, which grants Superuser to Asset Hub's chain location
  * (`LocationAsSuperuser`): each Transact dispatches as Root there, and
  * `dispatch_as(FellowshipOrigins::Architects)` re-enters the exact fellowship-path
- * calls — same XCMs, same FT-pallet custody on Hydration, and the periodic return
- * scheduled on the Collectives scheduler.
+ * calls — same XCMs, same FT custody, and the periodic task scheduled on the
+ * Collectives scheduler.
  *
  * Composition follows the derived mode:
  *   - setup / both: dispatch_as(Treasury) → transfer  (pre-funds the FT account on AH)
@@ -418,7 +607,6 @@ async function encodeTreasuryBatchCall(
 ): Promise<string> {
   const network = proposal.inputs.network;
   const ahApi = await getAssetHubApi(network);
-  const mode = proposal.inputs.mode;
 
   const { collectivesApi, txCalls } = await buildFellowshipTxs(proposal, dotPriceInUsd);
 
@@ -445,12 +633,13 @@ async function encodeTreasuryBatchCall(
     message: buildSuperuserTransactXcm(transactCalls),
   });
 
-  if (mode === 'return') {
+  if (!hasDcaLeg(proposal.inputs)) {
     return (await sendTx.getEncodedData()).asHex();
   }
 
   // Treasury spend: dispatch_as(Treasury) → transfer DOT to the FT account on AH,
-  // pre-funding the setup XCM's WithdrawAsset plus hop fees.
+  // pre-funding the setup XCM's WithdrawAsset plus hop fees (HOLLAR) or the swap
+  // ticks plus keep-alive headroom (dotUSD).
   const treasurySignedOrigin = {
     type: 'system' as const,
     value: { type: 'Signed' as const, value: ACCOUNTS.MAIN_TREASURY },
@@ -468,4 +657,3 @@ async function encodeTreasuryBatchCall(
   });
   return (await batchCall.getEncodedData()).asHex();
 }
-

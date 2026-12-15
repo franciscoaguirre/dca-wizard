@@ -6,7 +6,7 @@
 import type { SS58String } from "polkadot-api";
 import type { ChopsticksClients } from "./setup";
 import { advanceAllBlocks, advanceCollectivesBlocks, advanceHydrationBlocks } from "./setup";
-import { HYDRATION_ASSETS, DECIMALS, ACCOUNTS, ALICE } from "./constants";
+import { HYDRATION_ASSETS, ASSET_HUB_ASSETS, DECIMALS, ACCOUNTS, ALICE } from "./constants";
 
 // Track active DCAs for monitoring
 interface DcaInfo {
@@ -94,6 +94,17 @@ export async function printBalanceSnapshot(
       console.log(`    Asset Hub   DOT: ${fmtBalance(dotFree, DECIMALS.DOT)} (reserved: ${fmtBalance(dotReserved, DECIMALS.DOT)})`);
     } catch {
       console.log(`    Asset Hub   DOT: 0`);
+    }
+
+    // Asset Hub - dotUSD (pallet-assets)
+    try {
+      const dotUsd = await clients.ahApi.query.Assets.Account.getValue(
+        ASSET_HUB_ASSETS.polkadot.DOTUSD,
+        address,
+      );
+      console.log(`    Asset Hub   dotUSD: ${fmtBalance(dotUsd?.balance ?? 0n, DECIMALS.DOTUSD)}`);
+    } catch {
+      console.log(`    Asset Hub   dotUSD: 0`);
     }
 
     // Collectives - native balance
