@@ -123,11 +123,26 @@ export const DECIMALS = {
   DOTUSD: 6,
 } as const;
 
-// Timing Constants
-export const TIMING = {
-  BLOCK_TIME_SECONDS: 6,
-  BLOCKS_PER_DAY: 14400, // 24 * 60 * 60 / 6
+// Block time of each chain whose block numbers the proposal schedules against.
+// Every scheduler counts its own chain's blocks, so the same period in blocks is a
+// different wall-clock time on each chain: always convert with the chain that runs it.
+//   - COLLECTIVES: its scheduler runs the dotUSD swap ticks and the HOLLAR periodic
+//     returns. Measured 12.1 s average over 50,000 blocks (2026-12-17).
+//   - HYDRATION: the DCA pallet's `period`. Kept at the original 6 s assumption.
+//     Hydration currently produces ~2.2 s blocks, but whether pallet-dca periods
+//     count those blocks has not been verified, so this value is unchanged.
+export const BLOCK_TIME_SECONDS = {
+  HYDRATION: 6,
+  COLLECTIVES: 12,
 } as const;
+
+export type SchedulingChain = keyof typeof BLOCK_TIME_SECONDS;
+
+const SECONDS_PER_DAY = 24 * 60 * 60;
+
+export function blocksPerDay(chain: SchedulingChain): number {
+  return SECONDS_PER_DAY / BLOCK_TIME_SECONDS[chain];
+}
 
 // Default Values
 export const DEFAULTS = {
@@ -165,8 +180,9 @@ export const DCA_CONFIG = {
   // Asset Hub swap schedule limits. Every tick is one Collectives scheduler run
   // plus one HRMP message, so the cadence is coarser than Hydration's DCA pallet.
   ASSET_HUB: {
-    MIN_TICK_BLOCKS: 100, // ~10 min
-    DEFAULT_TICK_BLOCKS: 600, // ~1 h
+    // Collectives blocks (see BLOCK_TIME_SECONDS): the ticks run on its scheduler.
+    MIN_TICK_BLOCKS: 50, // ~10 min
+    DEFAULT_TICK_BLOCKS: 300, // ~1 h
     MAX_TICKS: 2000,
     // Per-tick size relative to the pool's DOT reserve, in basis points. Above
     // WARN the UI warns; above MAX the proposal is rejected. Sandwiching a
@@ -230,14 +246,19 @@ export function getChainEndpoint(
   return CHAIN_ENDPOINTS[network][chain];
 }
 
-// Convert days to blocks
-export function daysToBlocks(days: number): number {
-  return Math.floor(days * TIMING.BLOCKS_PER_DAY);
+// Convert days to blocks of `chain`
+export function daysToBlocks(days: number, chain: SchedulingChain): number {
+  return Math.floor(days * blocksPerDay(chain));
 }
 
-// Convert blocks to days
-export function blocksToDays(blocks: number): number {
-  return blocks / TIMING.BLOCKS_PER_DAY;
+// Convert blocks of `chain` to days
+export function blocksToDays(blocks: number, chain: SchedulingChain): number {
+  return blocks / blocksPerDay(chain);
+}
+
+// Convert blocks of `chain` to whole minutes
+export function blocksToMinutes(blocks: number, chain: SchedulingChain): number {
+  return Math.round((blocks * BLOCK_TIME_SECONDS[chain]) / 60);
 }
 
 // Format DOT amount with proper decimals

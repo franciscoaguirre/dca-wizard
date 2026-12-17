@@ -27,6 +27,7 @@ import type {
   NetworkType,
   ProposalMode,
   ProposalOrigin,
+  SchedulingChain,
   TargetAsset,
   Venue,
 } from '../api/constants';
@@ -134,6 +135,14 @@ export function hasSplit(inputs: LegInputs): boolean {
   return hasReturnLeg(inputs) || targetVenue(inputs) === 'assetHub';
 }
 
+/**
+ * The chain whose blocks `dcaFrequencyBlocks` counts: Hydration's DCA pallet for
+ * HOLLAR, the Collectives scheduler for the Asset Hub swap ticks.
+ */
+export function frequencyChain(venue: Venue): SchedulingChain {
+  return venue === 'assetHub' ? 'COLLECTIVES' : 'HYDRATION';
+}
+
 /** Minimum DCA frequency for the venue: Hydration DCA blocks vs Collectives scheduler ticks. */
 export function minFrequencyBlocks(venue: Venue): number {
   return venue === 'assetHub'
@@ -164,7 +173,7 @@ export interface DcaCalculations {
   dotPerTrade: bigint;             // 0n when return-only
   estimatedStableTotal: bigint;    // 0n when return-only; base units of targetAsset
   estimatedStablePerReturn: bigint; // HOLLAR only; 0n for dotUSD
-  totalDurationBlocks: number;     // 0 when return-only
+  totalDurationBlocks: number;     // 0 when return-only; blocks of frequencyChain(venue)
   sovereignAccount: string;        // FT pallet sovereign on Hydration (HOLLAR) / FT account on AH (dotUSD)
   feeEstimate: bigint;
   // Asset Hub venue only — null for HOLLAR.
@@ -247,7 +256,11 @@ function validateInputs(inputs: DcaWizardInputs): { valid: boolean; errors: stri
       errors.push('Slippage must be between 0.1% and 10%');
     }
     if (venue === 'assetHub' && inputs.dcaFrequencyBlocks && inputs.dcaDurationDays) {
-      const totalTrades = calculateTotalTrades(inputs.dcaDurationDays, inputs.dcaFrequencyBlocks);
+      const totalTrades = calculateTotalTrades(
+        inputs.dcaDurationDays,
+        inputs.dcaFrequencyBlocks,
+        frequencyChain(venue),
+      );
       if (totalTrades > DCA_CONFIG.ASSET_HUB.MAX_TICKS) {
         errors.push(
           `Too many swap ticks (${totalTrades.toLocaleString()}); the maximum is ${DCA_CONFIG.ASSET_HUB.MAX_TICKS.toLocaleString()}. Lower the frequency or shorten the duration.`,
@@ -370,9 +383,10 @@ export async function buildDcaProposal(
   let poolDotReserve: bigint | null = null;
 
   if (hasDcaLeg(inputs)) {
-    totalTrades = calculateTotalTrades(inputs.dcaDurationDays!, inputs.dcaFrequencyBlocks!);
+    const chain = frequencyChain(venue);
+    totalTrades = calculateTotalTrades(inputs.dcaDurationDays!, inputs.dcaFrequencyBlocks!, chain);
     dotPerTrade = calculateDotPerTrade(inputs.dotAmount!, totalTrades);
-    totalDurationBlocks = daysToBlocks(inputs.dcaDurationDays!);
+    totalDurationBlocks = daysToBlocks(inputs.dcaDurationDays!, chain);
 
     if (venue === 'assetHub') {
       // Pool-based estimate and floor; the quote is a safety parameter, so there is
@@ -420,7 +434,7 @@ export async function buildDcaProposal(
       estimatedStablePerReturn = calculateRateBasedHollarPerReturn(
         estimatedStableTotal,
         inputs.returnFrequencyDays!,
-        totalDurationBlocks,
+        inputs.dcaDurationDays!,
       );
     }
   }

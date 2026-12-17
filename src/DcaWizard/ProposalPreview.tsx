@@ -5,8 +5,15 @@
 
 import { useState, useEffect, useMemo } from 'react';
 import type { DcaProposal } from '../governance/builder';
-import { hasDcaLeg, hasReturnLeg, hasSplit, resolveTargetAsset, targetVenue } from '../governance/builder';
-import { DCA_CONFIG, TIMING, formatShort, getTargetAsset } from '../api/constants';
+import {
+  frequencyChain,
+  hasDcaLeg,
+  hasReturnLeg,
+  hasSplit,
+  resolveTargetAsset,
+  targetVenue,
+} from '../governance/builder';
+import { DCA_CONFIG, blocksToMinutes, formatShort, getTargetAsset } from '../api/constants';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert';
@@ -114,7 +121,7 @@ export function ProposalPreview({ proposal, dotPriceUsd, onBack, onNext }: Propo
                       <span className="text-secondary">Frequency</span>
                       <span className="text-primary font-medium">
                         Every {(inputs.dcaFrequencyBlocks ?? 0).toLocaleString()} blocks
-                        {' '}(≈ {Math.round(((inputs.dcaFrequencyBlocks ?? 0) * TIMING.BLOCK_TIME_SECONDS) / 60)} min)
+                        {' '}(≈ {blocksToMinutes(inputs.dcaFrequencyBlocks ?? 0, frequencyChain(targetVenue(inputs)))} min)
                       </span>
                     </div>
                     <div className="flex justify-between">

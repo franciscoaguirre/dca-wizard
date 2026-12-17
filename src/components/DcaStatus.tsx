@@ -12,14 +12,14 @@ import {
   type CollectivesScheduleStatus,
   type CollectivesScheduledTask,
 } from '../api/dca-status';
-import { DECIMALS, TIMING, formatShort } from '../api/constants';
+import { BLOCK_TIME_SECONDS, DECIMALS, formatShort, type SchedulingChain } from '../api/constants';
 
 const formatDot = (amount: bigint) => formatShort(amount, DECIMALS.DOT);
 const formatHollar = (amount: bigint) => formatShort(amount, DECIMALS.HOLLAR);
 
-/** Human "~N min / hr / days" from a block delta, using the chain block time. */
-function formatBlockDelta(blocks: number): string {
-  const seconds = blocks * TIMING.BLOCK_TIME_SECONDS;
+/** Human "~N min / hr / days" from a block delta, using `chain`'s block time. */
+function formatBlockDelta(blocks: number, chain: SchedulingChain): string {
+  const seconds = blocks * BLOCK_TIME_SECONDS[chain];
   if (seconds < 3600) return `~${Math.max(1, Math.round(seconds / 60))} min`;
   if (seconds < 86_400) return `~${(seconds / 3600).toFixed(1)} hr`;
   return `~${(seconds / 86_400).toFixed(1)} days`;
@@ -109,12 +109,12 @@ function HydrationColumn({
                 <p className="text-primary font-medium tabular-nums">
                   {formatDot(s.amountPerTrade)} DOT → HOLLAR
                   <span className="text-tertiary font-normal">
-                    {' '}every {formatBlockDelta(s.period)}
+                    {' '}every {formatBlockDelta(s.period, 'HYDRATION')}
                   </span>
                 </p>
                 {blocksAway != null && blocksAway > 0 && (
                   <p className="text-tertiary tabular-nums">
-                    next in {formatBlockDelta(blocksAway)}
+                    next in {formatBlockDelta(blocksAway, 'HYDRATION')}
                   </p>
                 )}
               </div>
@@ -136,8 +136,8 @@ function NextRun({ task, currentBlock }: { task: CollectivesScheduledTask; curre
   return (
     <p className="text-tertiary tabular-nums">
       next at block {task.block.toLocaleString()}
-      {blocksAway > 0 ? ` (${formatBlockDelta(blocksAway)})` : ''}
-      {task.periodBlocks != null ? ` · every ${formatBlockDelta(task.periodBlocks)}` : ''}
+      {blocksAway > 0 ? ` (${formatBlockDelta(blocksAway, 'COLLECTIVES')})` : ''}
+      {task.periodBlocks != null ? ` · every ${formatBlockDelta(task.periodBlocks, 'COLLECTIVES')}` : ''}
     </p>
   );
 }

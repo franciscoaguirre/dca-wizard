@@ -5,11 +5,11 @@
  * the same Router call shape works with an empty route — no explicit hop list needed.
  */
 
-import type { NetworkType } from '../api/constants';
+import type { NetworkType, SchedulingChain } from '../api/constants';
 import {
   getHydrationAssetId,
   DCA_CONFIG,
-  TIMING,
+  blocksPerDay,
 } from '../api/constants';
 import { Enum } from 'polkadot-api';
 import { XcmVersionedLocation } from '@polkadot-api/descriptors';
@@ -114,13 +114,15 @@ export async function encodeDcaScheduleCall(
 }
 
 /**
- * Calculate total number of DCA trades based on duration and frequency
+ * Calculate total number of DCA trades based on duration and frequency, where
+ * `frequencyBlocks` counts blocks of `chain` (the chain whose scheduler runs the trades).
  */
 export function calculateTotalTrades(
   durationDays: number,
-  frequencyBlocks: number
+  frequencyBlocks: number,
+  chain: SchedulingChain,
 ): number {
-  const totalBlocks = durationDays * TIMING.BLOCKS_PER_DAY;
+  const totalBlocks = durationDays * blocksPerDay(chain);
   return Math.floor(totalBlocks / frequencyBlocks);
 }
 

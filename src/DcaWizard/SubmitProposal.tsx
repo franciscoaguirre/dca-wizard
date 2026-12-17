@@ -8,9 +8,15 @@
 
 import { useState } from 'react';
 import type { DcaProposal } from '../governance/builder';
-import { hasDcaLeg, hasReturnLeg, resolveTargetAsset, targetVenue } from '../governance/builder';
+import {
+  frequencyChain,
+  hasDcaLeg,
+  hasReturnLeg,
+  resolveTargetAsset,
+  targetVenue,
+} from '../governance/builder';
 import { encodeProposal } from '../governance/call-encoder';
-import { TIMING, getTargetAsset } from '../api/constants';
+import { blocksToMinutes, getTargetAsset } from '../api/constants';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert';
@@ -294,7 +300,7 @@ export function SubmitProposal({ proposal, onBack }: SubmitProposalProps) {
                 <SummaryRow label="Duration" value={`${proposal.inputs.dcaDurationDays} days`} />
                 <SummaryRow
                   label="Frequency"
-                  value={`Every ${(proposal.inputs.dcaFrequencyBlocks ?? 0).toLocaleString()} blocks (≈ ${Math.round(((proposal.inputs.dcaFrequencyBlocks ?? 0) * TIMING.BLOCK_TIME_SECONDS) / 60)} min)`}
+                  value={`Every ${(proposal.inputs.dcaFrequencyBlocks ?? 0).toLocaleString()} blocks (≈ ${blocksToMinutes(proposal.inputs.dcaFrequencyBlocks ?? 0, frequencyChain(targetVenue(proposal.inputs)))} min)`}
                 />
                 <SummaryRow label="Trades" value={String(proposal.calculations.totalTrades)} />
               </>

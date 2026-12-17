@@ -7,7 +7,15 @@
 import type { WizardState, WizardAction } from './use-wizard-state';
 import { isAssetHubTarget } from './use-wizard-state';
 import type { ProposalOrigin, TargetAsset } from '../api/constants';
-import { DEFAULTS, DCA_CONFIG, TIMING, formatShort, getTargetAsset } from '../api/constants';
+import {
+  DCA_CONFIG,
+  DEFAULTS,
+  blocksPerDay,
+  blocksToMinutes,
+  formatShort,
+  getTargetAsset,
+} from '../api/constants';
+import { frequencyChain, minFrequencyBlocks } from '../governance/builder';
 import { tickShareOfPoolBps } from '../governance/asset-hub-swap';
 import { Card, CardContent } from '../components/ui/card';
 import { Input } from '../components/ui/input';
@@ -97,9 +105,8 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
   const showReturn = state.returnsEnabled && !assetHub;
   const showSplit = state.returnsEnabled || assetHub;
   const calculations = state.proposal?.calculations;
-  const minFrequency = assetHub
-    ? DCA_CONFIG.ASSET_HUB.MIN_TICK_BLOCKS
-    : 10;
+  const venue = assetHub ? 'assetHub' : 'hydration';
+  const minFrequency = minFrequencyBlocks(venue);
 
   useEffect(() => {
     dispatch({ type: 'SET_DOT_PRICE', payload: dotPrice });
@@ -266,7 +273,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                       <span className="text-xs text-tertiary whitespace-nowrap">blocks</span>
                     </div>
                     <p className="text-xs text-tertiary">
-                      ≈ {Math.round((state.dcaFrequencyBlocks * TIMING.BLOCK_TIME_SECONDS) / 60)} min
+                      ≈ {blocksToMinutes(state.dcaFrequencyBlocks, frequencyChain(venue))} min
                       {assetHub ? ' · one XCM per tick' : ''}
                     </p>
                     {state.errors.dcaFrequencyBlocks && (
@@ -466,13 +473,13 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                           min="1"
                           value={Math.max(
                             1,
-                            Math.round(state.returnFrequencyDays * TIMING.BLOCKS_PER_DAY)
+                            Math.round(state.returnFrequencyDays * blocksPerDay('COLLECTIVES'))
                           )}
                           parse={(s) => parseInt(s, 10)}
                           onChange={(blocks) =>
                             dispatch({
                               type: 'SET_RETURN_FREQUENCY',
-                              payload: blocks / TIMING.BLOCKS_PER_DAY,
+                              payload: blocks / blocksPerDay('COLLECTIVES'),
                             })
                           }
                           className="w-full"
@@ -484,7 +491,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                   <p className="text-xs text-tertiary">
                     {state.returnFrequencyUnit === 'days'
                       ? 'How often HOLLAR is returned to Treasury and Salary.'
-                      : `≈ ${Math.round(state.returnFrequencyDays * TIMING.BLOCKS_PER_DAY * TIMING.BLOCK_TIME_SECONDS / 60)} min between returns`}
+                      : `≈ ${Math.round(state.returnFrequencyDays * 24 * 60)} min between returns`}
                   </p>
                 </div>
 
@@ -519,7 +526,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                           : `Schedule runs ≈ ${(
                               state.numberOfReturns *
                               state.returnFrequencyDays *
-                              TIMING.BLOCKS_PER_DAY
+                              blocksPerDay('COLLECTIVES')
                             ).toLocaleString()} blocks`}
                       </p>
                     </div>
