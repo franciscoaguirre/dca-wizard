@@ -24,7 +24,8 @@ export function calculatePeriodicReturnParams(
   repetitions: number,
   hollarAmountPerReturn: bigint,
 ): PeriodicReturnSchedule {
-  const periodBlocks = daysToBlocks(returnFrequencyDays);
+  // Returns run on the Collectives scheduler, so the period counts Collectives blocks.
+  const periodBlocks = daysToBlocks(returnFrequencyDays, 'COLLECTIVES');
   return {
     initialDelayBlocks: periodBlocks,
     periodBlocks,
@@ -39,19 +40,24 @@ export function calculatePeriodicReturnParams(
  * between trade settlement and return execution.
  *
  *   hollarPerReturn = totalHollarAccumulated
- *                   × (returnPeriodBlocks / totalDcaDurationBlocks)
+ *                   × (returnFrequencyDays / dcaDurationDays)
  *                   × (1 - RETURN_BUFFER_PERCENT/100)
+ *
+ * The ratio is taken in time, not blocks: the returns count Collectives blocks and
+ * the DCA counts Hydration blocks, which have different block times. Both durations
+ * go through Hydration blocks only to keep the arithmetic in integers.
  */
 export function calculateRateBasedHollarPerReturn(
   totalHollarAccumulated: bigint,
   returnFrequencyDays: number,
-  totalDcaDurationBlocks: number,
+  dcaDurationDays: number,
 ): bigint {
-  if (totalDcaDurationBlocks <= 0) return 0n;
-  const returnPeriodBlocks = daysToBlocks(returnFrequencyDays);
+  const dcaDurationBlocks = daysToBlocks(dcaDurationDays, 'HYDRATION');
+  if (dcaDurationBlocks <= 0) return 0n;
+  const returnPeriodBlocks = daysToBlocks(returnFrequencyDays, 'HYDRATION');
   const gross =
     (totalHollarAccumulated * BigInt(returnPeriodBlocks)) /
-    BigInt(totalDcaDurationBlocks);
+    BigInt(dcaDurationBlocks);
   return (gross * BigInt(100 - DEFAULTS.RETURN_BUFFER_PERCENT)) / 100n;
 }
 

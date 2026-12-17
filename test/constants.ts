@@ -20,7 +20,7 @@ export {
   HYDRATION_ASSETS,
   ASSET_HUB_ASSETS,
   DECIMALS,
-  TIMING,
+  BLOCK_TIME_SECONDS,
 } from "../src/api/constants";
 
 // Unit values for convenience
