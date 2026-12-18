@@ -19,6 +19,7 @@ import { Button } from '../components/ui/button';
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert';
 import { ArrowRight, AlertTriangle, Code2, Copy, Check } from 'lucide-react';
 import { encodeProposal, getTransactionBreakdown } from '../governance/call-encoder';
+import { DryRunPanel } from '../dry-run/DryRunPanel';
 
 interface ProposalPreviewProps {
   proposal: DcaProposal;
@@ -326,6 +327,8 @@ export function ProposalPreview({ proposal, dotPriceUsd, onBack, onNext }: Propo
           )}
         </CardContent>
       </Card>
+
+      {assetHub && encoded && <DryRunPanel proposal={proposal} callHex={encoded} />}
 
       <div className="flex justify-between">
         <Button variant="outline" onClick={onBack}>
