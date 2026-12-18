@@ -27,7 +27,8 @@ import { Slider } from '../components/ui/slider';
 import { InfoPanel } from '../components/InfoPanel';
 import { ArrowDown } from 'lucide-react';
 import { useDotPrice } from '../api/price';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import { getProviderMode, providerMode$, type ProviderMode } from '../api/clients/provider-mode';
 
 interface DcaWizardFormProps {
   state: WizardState;
@@ -95,6 +96,15 @@ function ChoiceGrid<T extends string>({
   );
 }
 
+function useProviderMode(): ProviderMode {
+  const [mode, setMode] = useState<ProviderMode>(getProviderMode);
+  useEffect(() => {
+    const subscription = providerMode$.subscribe(setMode);
+    return () => subscription.unsubscribe();
+  }, []);
+  return mode;
+}
+
 export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
   const hasErrors = Object.keys(state.errors).length > 0;
   const { price: dotPrice } = useDotPrice();
@@ -119,6 +129,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
     }
   };
 
+  const providerMode = useProviderMode();
   const dotAmountNum = parseFloat(state.dotAmount) || 0;
   const usdValue = dotAmountNum * dotPrice;
   // HOLLAR: USD-peg estimate off the CoinGecko price. dotUSD: live pool quote from
@@ -243,7 +254,17 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                       </span>
                       <span className="text-base font-semibold text-primary ml-2">{symbol}</span>
                     </div>
-                    {assetHub && (
+                    {assetHub && dotAmountNum > 0 && estimatedOutput == null ? (
+                      state.errors.general ? (
+                        <p className="text-xs text-error mt-1">Could not get a quote from the Asset Hub pool: {state.errors.general}</p>
+                      ) : (
+                        <p className="text-xs text-tertiary mt-1">
+                          Getting a quote from the Asset Hub DOT/{symbol} pool…
+                          {providerMode === 'smoldot' &&
+                            ' The light client can take a few minutes to sync. For a faster start, switch to WebSocket RPC in the connection menu.'}
+                        </p>
+                      )
+                    ) : assetHub && (
                       <p className="text-xs text-tertiary mt-1">
                         {poolPrice != null
                           ? `Quoted from the Asset Hub DOT/${symbol} pool · 1 DOT ≈ ${poolPrice.toFixed(4)} ${symbol}`
