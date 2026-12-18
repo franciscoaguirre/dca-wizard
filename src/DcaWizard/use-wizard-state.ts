@@ -5,7 +5,8 @@
  * setup / return / both. dotUSD is always `setup` (swap ticks only).
  */
 
-import { useReducer, useEffect } from 'react';
+import { useReducer, useEffect, useState } from 'react';
+import { getProviderMode, providerMode$, type ProviderMode } from '../api/clients/provider-mode';
 import type { NetworkType, ProposalMode, ProposalOrigin, TargetAsset } from '../api/constants';
 import type { DcaWizardInputs, DcaProposal } from '../governance/builder';
 import {
@@ -90,6 +91,8 @@ export type WizardAction =
   | { type: 'BUILD_PROPOSAL_START' }
   | { type: 'BUILD_PROPOSAL_SUCCESS'; payload: DcaProposal }
   | { type: 'BUILD_PROPOSAL_ERROR'; payload: string }
+  /** A build was superseded (inputs or provider changed) before it finished. */
+  | { type: 'BUILD_PROPOSAL_ABANDONED' }
   | { type: 'GO_TO_STEP'; payload: 'form' | 'preview' | 'submit' }
   | { type: 'RESET' };
 
@@ -433,7 +436,10 @@ function wizardReducer(state: WizardState, action: WizardAction): WizardState {
       };
 
     case 'BUILD_PROPOSAL_START':
-      return { ...state, isBuilding: true };
+      return { ...state, isBuilding: true, errors: withoutError(state.errors, 'general') };
+
+    case 'BUILD_PROPOSAL_ABANDONED':
+      return { ...state, isBuilding: false };
 
     case 'BUILD_PROPOSAL_SUCCESS':
       return {
@@ -503,8 +509,20 @@ export function useWizardState() {
     state.treasurySplitPercent,
   ]);
 
+  // Rebuild when the provider changes: switching it destroys the chain clients,
+  // and a build waiting on the old client would never finish.
+  const [providerMode, setProviderModeState] = useState<ProviderMode>(getProviderMode);
+  useEffect(() => {
+    const subscription = providerMode$.subscribe(setProviderModeState);
+    return () => subscription.unsubscribe();
+  }, []);
+
   // Auto-build proposal when inputs change (debounced)
   useEffect(() => {
+    // Set when this build is superseded; its late result must not overwrite a newer one.
+    let superseded = false;
+    let started = false;
+    let finished = false;
     const timer = setTimeout(async () => {
       // Only build if we have valid inputs for the current mode.
       const errors = validateAllFields(state);
@@ -523,6 +541,7 @@ export function useWizardState() {
       if (state.mode === 'return' && !state.hollarAmountPerReturn) return;
 
       try {
+        started = true;
         dispatch({ type: 'BUILD_PROPOSAL_START' });
 
         const inputs: DcaWizardInputs = {
@@ -545,8 +564,11 @@ export function useWizardState() {
         };
 
         const proposal = await buildDcaProposal(inputs, state.dotPriceUsd);
-        dispatch({ type: 'BUILD_PROPOSAL_SUCCESS', payload: proposal });
+        finished = true;
+        if (!superseded) dispatch({ type: 'BUILD_PROPOSAL_SUCCESS', payload: proposal });
       } catch (error) {
+        finished = true;
+        if (superseded) return;
         dispatch({
           type: 'BUILD_PROPOSAL_ERROR',
           payload: error instanceof Error ? error.message : 'Failed to build proposal',
@@ -554,8 +576,13 @@ export function useWizardState() {
       }
     }, 500);
 
-    return () => clearTimeout(timer);
+    return () => {
+      superseded = true;
+      clearTimeout(timer);
+      if (started && !finished) dispatch({ type: 'BUILD_PROPOSAL_ABANDONED' });
+    };
   }, [
+    providerMode,
     state.network,
     state.mode,
     state.origin,
