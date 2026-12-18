@@ -14,14 +14,22 @@ import { ThemeToggle } from '../components/ThemeToggle';
 import { getAssetHubClient } from '../api/clients/dotAh';
 import { getHydrationClient } from '../api/clients/hydration';
 import { getCollectivesClient } from '../api/clients/collectives';
+import { providerModeChange$ } from '../api/clients/provider-mode';
 
 export function DcaWizard() {
   const { state, dispatch, canProceedToPreview } = useWizardState();
 
+  // Open all three chains up front, and again after a provider switch (which
+  // destroys every client) so they don't wait for their next caller.
   useEffect(() => {
-    getAssetHubClient('polkadot').catch(console.error);
-    getHydrationClient('polkadot').catch(console.error);
-    getCollectivesClient('polkadot').catch(console.error);
+    const connectAll = () => {
+      getAssetHubClient('polkadot').catch(console.error);
+      getHydrationClient('polkadot').catch(console.error);
+      getCollectivesClient('polkadot').catch(console.error);
+    };
+    connectAll();
+    const subscription = providerModeChange$.subscribe(connectAll);
+    return () => subscription.unsubscribe();
   }, []);
 
   const handleNext = () => {

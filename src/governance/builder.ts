@@ -37,6 +37,7 @@ import {
   VALIDATION,
   PER_HOP_FEE_PLANCK,
   COLLECTIVES_DELIVERY_FEE_PLANCK,
+  blocksToMinutes,
   daysToBlocks,
   getParachainId,
   getTargetAsset,
@@ -354,6 +355,37 @@ function invalidProposal(inputs: DcaWizardInputs, errors: string[]): DcaProposal
   };
 }
 
+/**
+ * Rejection text for a dotUSD tick above MAX_TICK_BPS_OF_POOL of the pool's DOT,
+ * with the two ways to fix it: smaller ticks (more frequent) or less DOT.
+ * One tick is about amount × frequency / durationBlocks, so the largest
+ * frequency that fits is MAX_BPS × reserve × durationBlocks / (amount × 10 000).
+ */
+function tickTooLargeMessage(
+  shareBps: number,
+  dotAmount: bigint,
+  poolDotReserve: bigint,
+  durationBlocks: number,
+  totalTrades: number,
+): string {
+  const maxBps = BigInt(DCA_CONFIG.ASSET_HUB.MAX_TICK_BPS_OF_POOL);
+  const head = `Each tick would be ${(shareBps / 100).toFixed(2)}% of the pool's DOT reserve (max ${DCA_CONFIG.ASSET_HUB.MAX_TICK_BPS_OF_POOL / 100}%).`;
+  const fixes: string[] = [];
+
+  const maxFrequency = Number((maxBps * poolDotReserve * BigInt(durationBlocks)) / (dotAmount * 10_000n));
+  if (maxFrequency >= minFrequencyBlocks('assetHub')) {
+    const minutes = Math.floor(blocksToMinutes(maxFrequency, 'COLLECTIVES'));
+    fixes.push(`use ticks of at most ${maxFrequency} blocks (~${minutes} min)`);
+  }
+  const maxAmount = (maxBps * poolDotReserve * BigInt(totalTrades)) / 10_000n;
+  if (maxAmount > 0n) {
+    fixes.push(`convert at most ${(maxAmount / 10n ** 10n).toLocaleString()} DOT over this duration`);
+  }
+  if (fixes.length === 0) return `${head} Reduce the DOT amount.`;
+  const sentence = fixes.join(', or ');
+  return `${head} To fit, ${sentence}.`;
+}
+
 export async function buildDcaProposal(
   inputs: DcaWizardInputs,
   dotPriceInUsd: number,
@@ -381,6 +413,9 @@ export async function buildDcaProposal(
   let quotePerTrade: bigint | null = null;
   let minOutPerTrade: bigint | null = null;
   let poolDotReserve: bigint | null = null;
+  // Set when the inputs are well-formed but the proposal must not be submitted.
+  // The calculations are still returned so the form can show the quote and why.
+  const rejections: string[] = [];
 
   if (hasDcaLeg(inputs)) {
     const chain = frequencyChain(venue);
@@ -406,9 +441,7 @@ export async function buildDcaProposal(
 
       const shareBps = tickShareOfPoolBps(dotPerTrade, poolDotReserve);
       if (shareBps > DCA_CONFIG.ASSET_HUB.MAX_TICK_BPS_OF_POOL) {
-        return invalidProposal(inputs, [
-          `Each tick would be ${(shareBps / 100).toFixed(2)}% of the pool's DOT reserve (max ${DCA_CONFIG.ASSET_HUB.MAX_TICK_BPS_OF_POOL / 100}%). Increase the frequency or reduce the DOT amount.`,
-        ]);
+        rejections.push(tickTooLargeMessage(shareBps, inputs.dotAmount!, poolDotReserve, totalDurationBlocks, totalTrades));
       }
     } else {
       estimatedStableTotal = estimateStableFromDot(
@@ -454,6 +487,10 @@ export async function buildDcaProposal(
     minOutPerTrade,
     poolDotReserve,
   };
+
+  if (rejections.length > 0) {
+    return { inputs, calculations, validation: { valid: false, errors: rejections, warnings: [] } };
+  }
 
   const warnings = generateWarnings(inputs, calculations);
 

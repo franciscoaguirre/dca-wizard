@@ -124,12 +124,13 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!hasErrors && state.proposal) {
+    if (!hasErrors && state.proposal?.validation.valid) {
       onNext();
     }
   };
 
   const providerMode = useProviderMode();
+  const proposalErrors = state.proposal?.validation.valid === false ? state.proposal.validation.errors : [];
   const dotAmountNum = parseFloat(state.dotAmount) || 0;
   const usdValue = dotAmountNum * dotPrice;
   // HOLLAR: USD-peg estimate off the CoinGecko price. dotUSD: live pool quote from
@@ -254,16 +255,19 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                       </span>
                       <span className="text-base font-semibold text-primary ml-2">{symbol}</span>
                     </div>
-                    {assetHub && dotAmountNum > 0 && estimatedOutput == null ? (
-                      state.errors.general ? (
-                        <p className="text-xs text-error mt-1">Could not get a quote from the Asset Hub pool: {state.errors.general}</p>
-                      ) : (
-                        <p className="text-xs text-tertiary mt-1">
-                          Getting a quote from the Asset Hub DOT/{symbol} pool…
-                          {providerMode === 'smoldot' &&
-                            ' The light client can take a few minutes to sync. For a faster start, switch to WebSocket RPC in the connection menu.'}
-                        </p>
-                      )
+                    {assetHub && dotAmountNum > 0 && proposalErrors.length > 0 ? (
+                      <p className="text-xs text-error mt-1">
+                        {proposalErrors[0]}
+                        {proposalErrors.length > 1 && ' (more below)'}
+                      </p>
+                    ) : assetHub && dotAmountNum > 0 && estimatedOutput == null && state.errors.general ? (
+                      <p className="text-xs text-error mt-1">Could not get a quote from the Asset Hub pool: {state.errors.general}</p>
+                    ) : assetHub && dotAmountNum > 0 && estimatedOutput == null ? (
+                      <p className="text-xs text-tertiary mt-1">
+                        Getting a quote from the Asset Hub DOT/{symbol} pool…
+                        {providerMode === 'smoldot' &&
+                          ' The light client can take a few minutes to sync. For a faster start, switch to WebSocket RPC in the connection menu.'}
+                      </p>
                     ) : assetHub && (
                       <p className="text-xs text-tertiary mt-1">
                         {poolPrice != null
@@ -666,7 +670,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
           <Button
             type="submit"
             size="lg"
-            disabled={hasErrors || !state.proposal || state.isBuilding}
+            disabled={hasErrors || !state.proposal?.validation.valid || state.isBuilding}
             className="min-w-[200px]"
           >
             {state.isBuilding ? 'Building proposal…' : 'Continue to preview'}
