@@ -11,6 +11,8 @@
     "test:dca": "npx tsx test/run-test.ts",
     "test:dca:call": "npx tsx test/run-test.ts --call",
     "test:dca:root": "npx tsx test/run-test.ts --root --call",
+    "dry-run-server": "tsx server/index.ts",
+    "test:dry-run": "tsx test/dry-run-smoke.ts",
     "chopsticks": "npx @acala-network/chopsticks@latest xcm -r test/chopsticks/polkadot.yml -p test/chopsticks/asset-hub.yml -p test/chopsticks/hydration.yml -p test/chopsticks/collectives.yml"
   },
   "dependencies": {
@@ -33,11 +35,11 @@
     "@polkadot-api/signer": "^0.2.0",
     "@polkadot-labs/hdkd": "^0.0.24",
     "@polkadot-labs/hdkd-helpers": "^0.0.25",
-    "tsx": "^4.19.0",
     "@tailwindcss/postcss": "^4.1.18",
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.5",
     "@types/react-dom": "^19.2.3",
+    "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^5.1.1",
     "autoprefixer": "^10.4.23",
     "eslint": "^9.39.1",
@@ -46,8 +48,10 @@
     "globals": "^16.5.0",
     "postcss": "^8.5.6",
     "tailwindcss": "^4.1.18",
+    "tsx": "^4.19.0",
     "typescript": "~5.9.3",
     "typescript-eslint": "^8.46.4",
-    "vite": "^7.2.4"
+    "vite": "^7.2.4",
+    "ws": "^8.19.0"
   }
 }

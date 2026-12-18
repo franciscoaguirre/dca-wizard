@@ -87,6 +87,34 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 npm run build
 ```
 
+### Dry run on a fork (dotUSD)
+
+The preview step can dry-run a dotUSD proposal on a chopsticks fork of
+Collectives + Asset Hub. A small server (`server/`) forks both chains per session,
+enacts the call with its real origin (Architects on Collectives, or Root on Asset
+Hub for the treasury origin), and the wizard drives it:
+
+- **Next tick / Run 5 ticks** run the scheduled swaps. Each tick is moved to the
+  next fork block, so no 300-block waits.
+- **Jump to last tick** runs the final run and confirms the task leaves the agenda.
+- **Pool price −10% / −60%** moves the DOT/dotUSD price to show what a tick does
+  below its floor.
+- **Reset** rewinds both chains to just after enactment.
+
+The panel checks the fork's results against the form: period, tick count, split,
+floors, funding, and termination. It also shows balances, the pool, every tick, and
+the chain events.
+
+```bash
+npm run dry-run-server   # http://localhost:8210, forks on demand (~0.5 GB each)
+npm run dev              # the Vite dev server proxies /dry-run and /healthz to it
+npm run test:dry-run     # headless end-to-end check (add --origin treasury)
+```
+
+Builds only show the panel when `VITE_DRY_RUN_URL` points at a deployed server.
+Server settings are environment variables (`PORT`, `ALLOWED_ORIGINS`, `MAX_SESSIONS`,
+`SESSION_IDLE_MS`, `SESSION_MAX_MS`, `CHOPSTICKS_DB_DIR`); see `server/config.ts`.
+
 ## Configuration
 
 ### Network Constants

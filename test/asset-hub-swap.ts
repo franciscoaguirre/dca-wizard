@@ -8,22 +8,16 @@
  * the first tick, and report swap events and dotUSD balance deltas.
  */
 
-import { Binary } from "polkadot-api";
-import {
-  XcmVersionedLocation,
-  XcmVersionedXcm,
-  XcmV5Instruction,
-  XcmV5Junction,
-  XcmV5Junctions,
-  XcmV3JunctionBodyId,
-  XcmV2JunctionBodyPart,
-} from "@polkadot-api/descriptors";
 import type { ChopsticksClients } from "./setup";
 import { advanceAllBlocks } from "./setup";
-import { ACCOUNTS, ASSET_HUB_ASSETS, DECIMALS, PARACHAIN_IDS } from "./constants";
-import { DOT_ASSET_ID_V5, assetHubLocalAssetLocationV5 } from "../src/governance/xcm-messages";
+import { DECIMALS } from "./constants";
+import {
+  dryRunSwapTick,
+  findSwapTickTask,
+  snapshotBalances,
+} from "../server/dotusd-chain";
+import type { BalancesSnapshot } from "../src/dry-run/protocol";
 
-const DOTUSD_ID = ASSET_HUB_ASSETS.polkadot.DOTUSD;
 const show = (value: unknown) =>
   JSON.stringify(value, (_, v) => (typeof v === "bigint" ? v.toString() : v));
 
@@ -34,146 +28,22 @@ function fmt(amount: bigint, decimals: number): string {
   return `${whole.toLocaleString()}.${frac}`;
 }
 
-export interface DotUsdSnapshot {
-  ftDot: bigint;
-  ftDotUsd: bigint;
-  salaryDotUsd: bigint;
-  poolDot: bigint;
-  poolDotUsd: bigint;
-}
-
-export async function snapshotDotUsd(clients: ChopsticksClients): Promise<DotUsdSnapshot> {
-  const api = clients.ahApi;
-  const [ft, ftDotUsd, salaryDotUsd, reserves] = await Promise.all([
-    api.query.System.Account.getValue(ACCOUNTS.FELLOWSHIP_TREASURY),
-    api.query.Assets.Account.getValue(DOTUSD_ID, ACCOUNTS.FELLOWSHIP_TREASURY),
-    api.query.Assets.Account.getValue(DOTUSD_ID, ACCOUNTS.FELLOWSHIP_SALARY),
-    api.apis.AssetConversionApi.get_reserves(
-      DOT_ASSET_ID_V5,
-      assetHubLocalAssetLocationV5(DOTUSD_ID),
-    ),
-  ]);
-  return {
-    ftDot: ft.data.free,
-    ftDotUsd: ftDotUsd?.balance ?? 0n,
-    salaryDotUsd: salaryDotUsd?.balance ?? 0n,
-    poolDot: reserves?.[0] ?? 0n,
-    poolDotUsd: reserves?.[1] ?? 0n,
-  };
-}
-
-export function printDotUsdSnapshot(label: string, snapshot: DotUsdSnapshot) {
+export function printDotUsdSnapshot(label: string, snapshot: BalancesSnapshot) {
   console.log(`\n  ${label}`);
-  console.log(`    FT DOT          : ${fmt(snapshot.ftDot, DECIMALS.DOT)}`);
-  console.log(`    FT dotUSD       : ${fmt(snapshot.ftDotUsd, DECIMALS.DOTUSD)}`);
-  console.log(`    Salary dotUSD   : ${fmt(snapshot.salaryDotUsd, DECIMALS.DOTUSD)}`);
+  console.log(`    FT DOT          : ${fmt(BigInt(snapshot.ftDot), DECIMALS.DOT)}`);
+  console.log(`    FT dotUSD       : ${fmt(BigInt(snapshot.ftDotUsd), DECIMALS.DOTUSD)}`);
+  console.log(`    Salary dotUSD   : ${fmt(BigInt(snapshot.salaryDotUsd), DECIMALS.DOTUSD)}`);
   console.log(
-    `    Pool reserves   : ${fmt(snapshot.poolDot, DECIMALS.DOT)} DOT / ${fmt(snapshot.poolDotUsd, DECIMALS.DOTUSD)} dotUSD`,
+    `    Pool reserves   : ${fmt(BigInt(snapshot.poolDot), DECIMALS.DOT)} DOT / ${fmt(BigInt(snapshot.poolDotUsd), DECIMALS.DOTUSD)} dotUSD`,
   );
 }
 
-export function printDotUsdDelta(before: DotUsdSnapshot, after: DotUsdSnapshot) {
+export function printDotUsdDelta(before: BalancesSnapshot, after: BalancesSnapshot) {
+  const delta = (field: keyof BalancesSnapshot) => BigInt(after[field]) - BigInt(before[field]);
   console.log(`\n  Deltas (after − before)`);
-  console.log(`    FT DOT          : ${fmt(after.ftDot - before.ftDot, DECIMALS.DOT)}`);
-  console.log(`    FT dotUSD       : +${fmt(after.ftDotUsd - before.ftDotUsd, DECIMALS.DOTUSD)}`);
-  console.log(`    Salary dotUSD   : +${fmt(after.salaryDotUsd - before.salaryDotUsd, DECIMALS.DOTUSD)}`);
-}
-
-export interface SwapTickTask {
-  block: number;
-  periodBlocks: number | null;
-  remaining: number | null;
-  message: XcmVersionedXcm;
-}
-
-/**
- * Find the first future Collectives agenda task that is a `PolkadotXcm.send`
- * whose V5 message carries a `Transact` (the swap tick).
- */
-export async function findSwapTickTask(clients: ChopsticksClients): Promise<SwapTickTask | null> {
-  const api = clients.collectivesApi;
-  const [now, agenda] = await Promise.all([
-    api.query.System.Number.getValue(),
-    api.query.Scheduler.Agenda.getEntries(),
-  ]);
-
-  const candidates: SwapTickTask[] = [];
-  for (const entry of agenda) {
-    const block = entry.keyArgs[0];
-    if (block < now) continue;
-    for (const task of entry.value) {
-      if (!task) continue;
-      let bytes: Binary | undefined;
-      if (task.call.type === "Inline") {
-        bytes = task.call.value;
-      } else if (task.call.type === "Lookup") {
-        bytes = await api.query.Preimage.PreimageFor.getValue([
-          task.call.value.hash,
-          task.call.value.len,
-        ]);
-      }
-      if (!bytes) continue;
-      try {
-        const decoded = (await api.txFromCallData(bytes)).decodedCall as {
-          type: string;
-          value: { type: string; value: { message: XcmVersionedXcm } };
-        };
-        if (decoded.type !== "PolkadotXcm" || decoded.value.type !== "send") continue;
-        const message = decoded.value.value.message;
-        if (message.type !== "V5") continue;
-        if (!message.value.some((instruction) => instruction.type === "Transact")) continue;
-        candidates.push({
-          block,
-          periodBlocks: task.maybe_periodic ? task.maybe_periodic[0] : null,
-          remaining: task.maybe_periodic ? task.maybe_periodic[1] : null,
-          message,
-        });
-      } catch {
-        continue;
-      }
-    }
-  }
-  candidates.sort((a, b) => a.block - b.block);
-  return candidates[0] ?? null;
-}
-
-/**
- * Dry-run the swap tick on Asset Hub exactly as it would arrive from Collectives:
- * origin = sibling Collectives, message = DescendOrigin(Architects plurality) +
- * the scheduled XCM. Surfaces barrier / alias / dispatch problems with a real
- * error code before any blocks are burned.
- */
-export async function dryRunSwapTick(clients: ChopsticksClients, task: SwapTickTask) {
-  if (task.message.type !== "V5") throw new Error("expected a V5 message");
-  const architectsInterior = XcmV5Junctions.X2([
-    XcmV5Junction.Plurality({
-      id: XcmV3JunctionBodyId.Technical(),
-      part: XcmV2JunctionBodyPart.Voice(),
-    }),
-    XcmV5Junction.GeneralIndex(4n),
-  ] as const);
-  const xcm = XcmVersionedXcm.V5([
-    XcmV5Instruction.DescendOrigin(architectsInterior),
-    ...task.message.value,
-  ]);
-  const origin = XcmVersionedLocation.V5({
-    parents: 1,
-    interior: XcmV5Junctions.X1(XcmV5Junction.Parachain(PARACHAIN_IDS.polkadot.COLLECTIVES)),
-  });
-
-  const result = await clients.ahApi.apis.DryRunApi.dry_run_xcm(origin, xcm);
-  if (!result.success) {
-    console.log(`  Dry run failed: ${show(result.value)}`);
-    return result;
-  }
-  console.log(`  Dry run execution_result: ${show(result.value.execution_result)}`);
-  for (const event of result.value.emitted_events) {
-    const e = event as { type: string; value: { type: string; value: unknown } };
-    if (["AssetConversion", "Assets", "Balances", "PolkadotXcm"].includes(e.type)) {
-      console.log(`    event ${e.type}.${e.value.type}: ${show(e.value.value)}`);
-    }
-  }
-  return result;
+  console.log(`    FT DOT          : ${fmt(delta("ftDot"), DECIMALS.DOT)}`);
+  console.log(`    FT dotUSD       : +${fmt(delta("ftDotUsd"), DECIMALS.DOTUSD)}`);
+  console.log(`    Salary dotUSD   : +${fmt(delta("salaryDotUsd"), DECIMALS.DOTUSD)}`);
 }
 
 /**
@@ -219,7 +89,7 @@ async function advanceCollectivesTo(clients: ChopsticksClients, targetBlock: num
  */
 export async function runDotUsdChecks(clients: ChopsticksClients) {
   console.log("\n[dotUSD · 1] Snapshot before the first tick\n");
-  const before = await snapshotDotUsd(clients);
+  const before = await snapshotBalances(clients);
   printDotUsdSnapshot("Before", before);
 
   console.log("\n[dotUSD · 2] Locating the swap tick on the Collectives scheduler\n");
@@ -234,7 +104,13 @@ export async function runDotUsdChecks(clients: ChopsticksClients) {
   );
 
   console.log("\n[dotUSD · 3] Dry-running the tick XCM on Asset Hub\n");
-  await dryRunSwapTick(clients, task);
+  const dryRun = await dryRunSwapTick(clients, task.message);
+  console.log(`  Dry run execution_result: ${dryRun.detail}`);
+  for (const event of dryRun.events) {
+    if (["AssetConversion", "Assets", "Balances", "PolkadotXcm"].includes(event.section)) {
+      console.log(`    event ${event.section}.${event.method}: ${show(event.payload)}`);
+    }
+  }
 
   console.log("\n[dotUSD · 4] Advancing Collectives to the tick block\n");
   await advanceCollectivesTo(clients, task.block + 1);
@@ -253,7 +129,7 @@ export async function runDotUsdChecks(clients: ChopsticksClients) {
   console.log(`  ${swaps} SwapExecuted event(s)`);
 
   console.log("\n[dotUSD · 6] Snapshot after the first tick\n");
-  const after = await snapshotDotUsd(clients);
+  const after = await snapshotBalances(clients);
   printDotUsdSnapshot("After", after);
   printDotUsdDelta(before, after);
 
