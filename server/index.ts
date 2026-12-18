@@ -49,6 +49,17 @@ function corsHeaders(request: IncomingMessage): Record<string, string> {
 }
 
 const httpServer = createServer((request, response) => {
+  // Preflight from a public page (e.g. GitHub Pages) to a server on the user's
+  // own machine: Chrome's private-network checks want this explicit opt-in.
+  if (request.method === 'OPTIONS' && request.url === '/healthz') {
+    const headers = corsHeaders(request);
+    if (headers['access-control-allow-origin'] && request.headers['access-control-request-private-network']) {
+      headers['access-control-allow-private-network'] = 'true';
+    }
+    response.writeHead(204, headers);
+    response.end();
+    return;
+  }
   if (request.url === '/healthz') {
     response.writeHead(200, { 'content-type': 'application/json', ...corsHeaders(request) });
     response.end(JSON.stringify(health()));

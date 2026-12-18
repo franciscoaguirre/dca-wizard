@@ -111,7 +111,15 @@ npm run dev              # the Vite dev server proxies /dry-run and /healthz to 
 npm run test:dry-run     # headless end-to-end check (add --origin treasury)
 ```
 
-Builds only show the panel when `VITE_DRY_RUN_URL` points at a deployed server.
+The panel picks its server at run time: **This computer** (`http://localhost:8210`,
+what `npm run dry-run-server` listens on) or **Another server** with any URL. The
+choice is saved in the browser, so the same build (including the GitHub Pages one)
+works against a local or a deployed server. `VITE_DRY_RUN_URL`, if set at build
+time, only pre-fills the other-server URL.
+
+A deployed server must list the wizard's origin in `ALLOWED_ORIGINS` and be served
+over https/wss when the wizard is on https. A local server allows any origin by
+default; Chrome may ask once for permission to let the site reach your local network.
 Server settings are environment variables (`PORT`, `ALLOWED_ORIGINS`, `MAX_SESSIONS`,
 `SESSION_IDLE_MS`, `SESSION_MAX_MS`, `CHOPSTICKS_DB_DIR`); see `server/config.ts`.
 

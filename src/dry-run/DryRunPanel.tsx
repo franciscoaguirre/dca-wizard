@@ -11,6 +11,7 @@ import { cn } from '../lib/utils';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Alert, AlertDescription } from '../components/ui/alert';
+import { Input } from '../components/ui/input';
 import {
   ACCOUNTS,
   BLOCK_TIME_SECONDS,
@@ -19,7 +20,15 @@ import {
 } from '../api/constants';
 import type { DcaProposal } from '../governance/builder';
 import type { DryRunCommand, DryRunState, TickRecord } from './protocol';
-import { useDryRun, useDryRunAvailability } from './useDryRun';
+import {
+  LOCAL_SERVER_URL,
+  mixedContentProblem,
+  selectedEndpoints,
+  useDryRun,
+  useDryRunAvailability,
+  useServerChoice,
+  type ServerKind,
+} from './useDryRun';
 
 // ---------------------------------------------------------------------------
 // Formatting
@@ -267,13 +276,67 @@ function useMinutesLeft(expiresAt: number | undefined): number | null {
 // Panel
 // ---------------------------------------------------------------------------
 
+const SERVER_KINDS: { kind: ServerKind; label: string }[] = [
+  { kind: 'local', label: 'This computer' },
+  { kind: 'other', label: 'Another server' },
+];
+
+function ServerPicker({ kind, otherUrl, onKind, onOtherUrl }: {
+  kind: ServerKind;
+  otherUrl: string;
+  onKind: (kind: ServerKind) => void;
+  onOtherUrl: (url: string) => void;
+}) {
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="text-sm font-medium text-secondary">Server</span>
+        <div role="radiogroup" aria-label="Dry-run server" className="inline-flex rounded-small bg-surface-nested p-0.5">
+          {SERVER_KINDS.map((option) => (
+            <button
+              key={option.kind}
+              type="button"
+              role="radio"
+              aria-checked={kind === option.kind}
+              onClick={() => onKind(option.kind)}
+              className={cn(
+                'rounded-small px-3 py-1 text-sm font-medium transition-colors cursor-pointer',
+                kind === option.kind
+                  ? 'bg-selection-container-active text-primary'
+                  : 'text-secondary hover:bg-selection-container-hover',
+              )}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        {kind === 'local' && <span className="font-mono text-xs text-tertiary">{LOCAL_SERVER_URL}</span>}
+      </div>
+      {kind === 'other' && (
+        <Input
+          value={otherUrl}
+          onChange={(event) => onOtherUrl(event.target.value)}
+          placeholder="https://dry-run.example.org"
+          aria-label="Dry-run server URL"
+          spellCheck={false}
+          autoComplete="off"
+          className="font-mono text-sm cursor-text"
+        />
+      )}
+    </div>
+  );
+}
+
 interface DryRunPanelProps {
   proposal: DcaProposal;
   callHex: string;
 }
 
 export function DryRunPanel({ proposal, callHex }: DryRunPanelProps) {
-  const [availability, recheck] = useDryRunAvailability();
+  const [serverChoice, setServerChoice] = useServerChoice();
+  const endpoints = selectedEndpoints(serverChoice);
+  const blocked = endpoints ? mixedContentProblem(endpoints) : null;
+  const [availability, recheck] = useDryRunAvailability(blocked ? null : endpoints);
   const session = useDryRun();
   const [logOpen, setLogOpen] = useState(false);
   const state = session.state;
@@ -287,7 +350,7 @@ export function DryRunPanel({ proposal, callHex }: DryRunPanelProps) {
   const ended = status === 'ended' || status === 'error' || session.connection === 'closed';
 
   const run = (command: DryRunCommand) => session.command(command);
-  const start = () => session.start(callHex, origin);
+  const start = () => endpoints && session.start(endpoints, callHex, origin);
 
   const intro = (
     <p className="text-sm text-secondary">
@@ -311,14 +374,28 @@ export function DryRunPanel({ proposal, callHex }: DryRunPanelProps) {
               <AlertDescription>{session.error}</AlertDescription>
             </Alert>
           )}
-          {availability.kind === 'unreachable' ? (
-            <div className="flex items-center gap-3">
-              <p className="text-sm text-warning">The dry-run server is not reachable.</p>
+          <ServerPicker
+            kind={serverChoice.kind}
+            otherUrl={serverChoice.otherUrl}
+            onKind={(kind) => setServerChoice({ ...serverChoice, kind })}
+            onOtherUrl={(otherUrl) => setServerChoice({ ...serverChoice, otherUrl })}
+          />
+          {!endpoints ? (
+            <p className="text-sm text-warning">Enter the dry-run server's URL, e.g. https://dry-run.example.org.</p>
+          ) : blocked ? (
+            <p className="text-sm text-warning">{blocked}</p>
+          ) : availability.kind === 'unreachable' ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="text-sm text-warning">
+                No dry-run server answered at {endpoints.base}.
+                {serverChoice.kind === 'local' && <> Start one with <code className="font-mono">npm run dry-run-server</code>.</>}
+              </p>
               <Button variant="outline" size="sm" onClick={recheck}>Check again</Button>
             </div>
           ) : (
             <div className="flex items-center gap-3">
               <Button onClick={start} disabled={availability.kind !== 'available'}>Start dry run</Button>
+              {availability.kind === 'checking' && <span className="text-xs text-tertiary">Checking {endpoints.base}…</span>}
               {availability.kind === 'available' && (
                 <span className="text-xs text-tertiary">
                   {availability.health.active} of {availability.health.capacity} forks in use · forking takes about a minute
@@ -351,6 +428,7 @@ export function DryRunPanel({ proposal, callHex }: DryRunPanelProps) {
                 ? `Forked at Collectives #${state.session.forkBlocks.collectives.toLocaleString()} · Asset Hub #${state.session.forkBlocks.assetHub.toLocaleString()}`
                 : 'Forking…'}
               {!ended && minutesLeft !== null && ` · ends in ${minutesLeft} min`}
+              {endpoints && ` · ${endpoints.base}`}
             </p>
           </div>
           {ended ? (
