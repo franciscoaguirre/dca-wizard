@@ -367,7 +367,7 @@ function wizardReducer(state: WizardState, action: WizardAction): WizardState {
       const combo = validateCombination(dcaEnabled, state.returnsEnabled);
       return {
         ...nextState,
-        errors: combo ? { ...errors, combination: combo } : errors,
+        errors: combo ? { combination: combo } : errors,
       };
     }
 
@@ -380,7 +380,7 @@ function wizardReducer(state: WizardState, action: WizardAction): WizardState {
       const combo = validateCombination(state.dcaEnabled, returnsEnabled);
       return {
         ...nextState,
-        errors: combo ? { ...errors, combination: combo } : errors,
+        errors: combo ? { combination: combo } : errors,
       };
     }
 
