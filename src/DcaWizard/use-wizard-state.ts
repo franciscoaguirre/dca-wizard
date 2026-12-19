@@ -367,7 +367,7 @@ function wizardReducer(state: WizardState, action: WizardAction): WizardState {
       const combo = validateCombination(dcaEnabled, state.returnsEnabled);
       return {
         ...nextState,
-        errors: combo ? { ...errors, combination: combo } : errors,
+        errors: combo ? { combination: combo } : errors,
       };
     }
 
@@ -380,7 +380,7 @@ function wizardReducer(state: WizardState, action: WizardAction): WizardState {
       const combo = validateCombination(state.dcaEnabled, returnsEnabled);
       return {
         ...nextState,
-        errors: combo ? { ...errors, combination: combo } : errors,
+        errors: combo ? { combination: combo } : errors,
       };
     }
 
@@ -602,7 +602,8 @@ export function useWizardState() {
   const hasRequiredInput =
     state.mode === 'return' ? !!state.hollarAmountPerReturn : !!state.dotAmount;
   const isFormValid = Object.keys(state.errors).length === 0 && hasRequiredInput;
-  const canProceedToPreview = isFormValid && state.proposal !== null && !state.isBuilding;
+  const canProceedToPreview =
+    isFormValid && state.proposal !== null && state.proposal.validation.valid && !state.isBuilding;
 
   return {
     state,

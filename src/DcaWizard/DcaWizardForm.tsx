@@ -22,7 +22,7 @@ import { Input } from '../components/ui/input';
 import { NumberInput } from '../components/ui/number-input';
 import { Label } from '../components/ui/label';
 import { Button } from '../components/ui/button';
-import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert';
+import { Alert, AlertDescription } from '../components/ui/alert';
 import { Slider } from '../components/ui/slider';
 import { InfoPanel } from '../components/InfoPanel';
 import { ArrowDown } from 'lucide-react';
@@ -96,6 +96,30 @@ function ChoiceGrid<T extends string>({
   );
 }
 
+/** Errors about one part of the form, rendered where that part is. */
+function FormIssues({ issues }: { issues: (string | undefined)[] }) {
+  const shown = issues.filter((issue): issue is string => Boolean(issue));
+  if (shown.length === 0) return null;
+  return (
+    <Alert variant="error" data-form-issue>
+      <AlertDescription>
+        {shown.length === 1 ? (
+          <p className="text-sm text-error">{shown[0]}</p>
+        ) : (
+          <ul className="list-disc list-inside space-y-1 text-sm text-error">
+            {shown.map((issue) => <li key={issue}>{issue}</li>)}
+          </ul>
+        )}
+      </AlertDescription>
+    </Alert>
+  );
+}
+
+/** Scroll the first visible form error into view. */
+function showFirstIssue() {
+  document.querySelector('[data-form-issue]')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
 function useProviderMode(): ProviderMode {
   const [mode, setMode] = useState<ProviderMode>(getProviderMode);
   useEffect(() => {
@@ -124,12 +148,20 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!hasErrors && state.proposal) {
+    if (!hasErrors && state.proposal?.validation.valid) {
       onNext();
     }
   };
 
   const providerMode = useProviderMode();
+  // Problems found while building the proposal (pool limits, quote failures), shown
+  // next to the conversion they are about rather than at the end of the form.
+  const buildIssues = [
+    ...(state.proposal?.validation.valid === false ? state.proposal.validation.errors : []),
+    ...(state.errors.general ? [`Could not build the proposal: ${state.errors.general}`] : []),
+  ];
+  const issueCount = Object.keys(state.errors).length + (state.proposal?.validation.valid === false ? state.proposal.validation.errors.length : 0);
+  const blocked = issueCount > 0 && !state.isBuilding;
   const dotAmountNum = parseFloat(state.dotAmount) || 0;
   const usdValue = dotAmountNum * dotPrice;
   // HOLLAR: USD-peg estimate off the CoinGecko price. dotUSD: live pool quote from
@@ -234,8 +266,8 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                       </p>
                     )}
                   </div>
-                  {state.touched.dotAmount && state.errors.dotAmount && (
-                    <p className="text-xs text-error">{state.errors.dotAmount}</p>
+                  {(state.touched.dotAmount || state.dotAmount !== '') && state.errors.dotAmount && (
+                    <p className="text-xs text-error" data-form-issue>{state.errors.dotAmount}</p>
                   )}
                 </div>
 
@@ -254,16 +286,12 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                       </span>
                       <span className="text-base font-semibold text-primary ml-2">{symbol}</span>
                     </div>
-                    {assetHub && dotAmountNum > 0 && estimatedOutput == null ? (
-                      state.errors.general ? (
-                        <p className="text-xs text-error mt-1">Could not get a quote from the Asset Hub pool: {state.errors.general}</p>
-                      ) : (
-                        <p className="text-xs text-tertiary mt-1">
-                          Getting a quote from the Asset Hub DOT/{symbol} pool…
-                          {providerMode === 'smoldot' &&
-                            ' The light client can take a few minutes to sync. For a faster start, switch to WebSocket RPC in the connection menu.'}
-                        </p>
-                      )
+                    {assetHub && dotAmountNum > 0 && estimatedOutput == null && !buildIssues.length ? (
+                      <p className="text-xs text-tertiary mt-1">
+                        Getting a quote from the Asset Hub DOT/{symbol} pool…
+                        {providerMode === 'smoldot' &&
+                          ' The light client can take a few minutes to sync. For a faster start, switch to WebSocket RPC in the connection menu.'}
+                      </p>
                     ) : assetHub && (
                       <p className="text-xs text-tertiary mt-1">
                         {poolPrice != null
@@ -273,6 +301,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                     )}
                   </div>
                 </div>
+                <FormIssues issues={buildIssues} />
               </div>
 
               <div>
@@ -298,7 +327,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                       {assetHub ? ' · one XCM per tick' : ''}
                     </p>
                     {state.errors.dcaFrequencyBlocks && (
-                      <p className="text-xs text-error">{state.errors.dcaFrequencyBlocks}</p>
+                      <p className="text-xs text-error" data-form-issue>{state.errors.dcaFrequencyBlocks}</p>
                     )}
                   </div>
 
@@ -318,7 +347,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                       <span className="text-xs text-tertiary whitespace-nowrap">days</span>
                     </div>
                     {state.errors.dcaDurationDays && (
-                      <p className="text-xs text-error">{state.errors.dcaDurationDays}</p>
+                      <p className="text-xs text-error" data-form-issue>{state.errors.dcaDurationDays}</p>
                     )}
                   </div>
 
@@ -354,7 +383,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                         <span className="text-xs text-tertiary">%</span>
                       </div>
                       {state.errors.slippagePercent && (
-                        <p className="text-xs text-error">{state.errors.slippagePercent}</p>
+                        <p className="text-xs text-error" data-form-issue>{state.errors.slippagePercent}</p>
                       )}
                     </div>
                   )}
@@ -418,6 +447,8 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
             )}
           </div>
 
+          <FormIssues issues={[state.errors.combination, ...(showSetup ? [] : buildIssues)]} />
+
           {showReturn && (
             <>
               {state.mode === 'return' && (
@@ -444,8 +475,8 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                     <p className="text-xs text-tertiary">
                       Amount of HOLLAR to withdraw from the Fellowship Treasury sovereign on Hydration each return.
                     </p>
-                    {state.touched.hollarAmountPerReturn && state.errors.hollarAmountPerReturn && (
-                      <p className="text-xs text-error">{state.errors.hollarAmountPerReturn}</p>
+                    {(state.touched.hollarAmountPerReturn || state.hollarAmountPerReturn !== '') && state.errors.hollarAmountPerReturn && (
+                      <p className="text-xs text-error" data-form-issue>{state.errors.hollarAmountPerReturn}</p>
                     )}
                   </div>
                 </div>
@@ -531,7 +562,7 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                       className="w-full"
                     />
                     {state.errors.numberOfReturns && (
-                      <p className="text-xs text-error">{state.errors.numberOfReturns}</p>
+                      <p className="text-xs text-error" data-form-issue>{state.errors.numberOfReturns}</p>
                     )}
                   </div>
                 ) : (
@@ -612,6 +643,9 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
                   <span className="text-primary">{state.treasurySplitPercent}%</span>
                   <span className="text-primary">{100 - state.treasurySplitPercent}%</span>
                 </div>
+                {state.errors.treasurySplitPercent && (
+                  <p className="text-xs text-error" data-form-issue>{state.errors.treasurySplitPercent}</p>
+                )}
                 {assetHub && (
                   <p className="text-xs text-tertiary">
                     Applied to every swap: each tick runs one swap per beneficiary with that share of the DOT.
@@ -623,32 +657,6 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
         </CardContent>
       </Card>
 
-      {hasErrors && (
-        <Alert variant="error">
-          <AlertTitle>Fix these before continuing</AlertTitle>
-          <AlertDescription>
-            <ul className="list-disc list-inside space-y-1">
-              {Object.entries(state.errors).map(([field, error]) => (
-                <li key={field}>{error}</li>
-              ))}
-            </ul>
-          </AlertDescription>
-        </Alert>
-      )}
-
-      {state.proposal?.validation?.errors && state.proposal.validation.errors.length > 0 && (
-        <Alert variant="error">
-          <AlertTitle>Configuration issue</AlertTitle>
-          <AlertDescription>
-            <ul className="list-disc list-inside space-y-1">
-              {state.proposal.validation.errors.map((error, idx) => (
-                <li key={idx}>{error}</li>
-              ))}
-            </ul>
-          </AlertDescription>
-        </Alert>
-      )}
-
       <div className="space-y-3">
         {!state.proposal && !state.isBuilding && state.mode !== 'return' && state.dotAmount === '' && (
           <Alert>
@@ -657,16 +665,28 @@ export function DcaWizardForm({ state, dispatch, onNext }: DcaWizardFormProps) {
             </AlertDescription>
           </Alert>
         )}
-        {!state.proposal && !state.isBuilding && state.mode === 'return' && state.hollarAmountPerReturn === '' && (
+        {!state.proposal && !state.isBuilding && state.mode === 'return' && state.returnsEnabled && state.hollarAmountPerReturn === '' && (
           <Alert>
             <AlertDescription>Enter a HOLLAR amount per return to continue.</AlertDescription>
           </Alert>
         )}
-        <div className="flex justify-end">
+        <div className="flex items-center justify-end gap-4">
+          {blocked && (
+            <p className="text-sm text-error">
+              {issueCount === 1 ? 'An issue above needs fixing.' : `${issueCount} issues above need fixing.`}{' '}
+              <button
+                type="button"
+                onClick={showFirstIssue}
+                className="font-medium underline underline-offset-2 hover:text-primary transition-colors cursor-pointer"
+              >
+                Show
+              </button>
+            </p>
+          )}
           <Button
             type="submit"
             size="lg"
-            disabled={hasErrors || !state.proposal || state.isBuilding}
+            disabled={hasErrors || !state.proposal?.validation.valid || state.isBuilding}
             className="min-w-[200px]"
           >
             {state.isBuilding ? 'Building proposal…' : 'Continue to preview'}

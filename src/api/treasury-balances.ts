@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react';
 import { ACCOUNTS, ASSET_HUB_ASSETS, type NetworkType } from './constants';
 import { getAssetHubApi } from './clients/dotAh';
 import { hollarAssetIdV5 } from '../governance/xcm-messages';
+import { providerModeChange$ } from './clients/provider-mode';
 
 export interface AccountBalances {
   dot: bigint;
@@ -63,35 +64,47 @@ export function useTreasuryBalances(network: NetworkType): TreasuryBalancesResul
 
   useEffect(() => {
     let cancelled = false;
+    // Bumped on a provider switch: a load still waiting on the destroyed clients
+    // must not overwrite the one started on the new provider.
+    let generation = 0;
 
     const load = async () => {
+      const started = generation;
+      const stale = () => cancelled || started !== generation;
       try {
         const [m, t, s] = await Promise.all([
           fetchAccountBalances(network, ACCOUNTS.MAIN_TREASURY),
           fetchAccountBalances(network, ACCOUNTS.FELLOWSHIP_TREASURY),
           fetchAccountBalances(network, ACCOUNTS.FELLOWSHIP_SALARY),
         ]);
-        if (cancelled) return;
+        if (stale()) return;
         setMainTreasury(m);
         setTreasury(t);
         setSalary(s);
         setError(null);
       } catch (e) {
-        if (cancelled) return;
+        if (stale()) return;
         setMainTreasury((prev) => prev ?? ZERO);
         setTreasury((prev) => prev ?? ZERO);
         setSalary((prev) => prev ?? ZERO);
         setError(e instanceof Error ? e.message : 'Failed to load balances');
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!stale()) setLoading(false);
       }
     };
 
     load();
     const interval = setInterval(load, REFRESH_MS);
+    // Switching provider destroys the chain clients; reload now instead of at
+    // the next refresh, which also reconnects the chains this hook reads.
+    const providerSwitch = providerModeChange$.subscribe(() => {
+      generation += 1;
+      void load();
+    });
     return () => {
       cancelled = true;
       clearInterval(interval);
+      providerSwitch.unsubscribe();
     };
   }, [network]);
 

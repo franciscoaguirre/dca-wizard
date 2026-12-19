@@ -27,6 +27,7 @@ import { getHydrationApi } from './clients/hydration';
 import { getCollectivesApi } from './clients/collectives';
 import { getAssetHubApi } from './clients/dotAh';
 import { getFellowshipTreasurySovereignOnHydration } from '../governance/dca-setup';
+import { providerModeChange$ } from './clients/provider-mode';
 
 export interface HydrationSchedule {
   id: number;
@@ -322,30 +323,42 @@ export function useFellowshipDcaStatus(network: NetworkType): DcaStatusResult {
 
   useEffect(() => {
     let cancelled = false;
+    // Bumped on a provider switch: a load still waiting on the destroyed clients
+    // must not overwrite the one started on the new provider.
+    let generation = 0;
 
     const load = async () => {
+      const started = generation;
+      const stale = () => cancelled || started !== generation;
       try {
         const [h, c] = await Promise.all([
           fetchHydrationDcaStatus(network),
           fetchCollectivesScheduleStatus(network),
         ]);
-        if (cancelled) return;
+        if (stale()) return;
         setHydration(h);
         setCollectives(c);
         setError(null);
       } catch (e) {
-        if (cancelled) return;
+        if (stale()) return;
         setError(e instanceof Error ? e.message : 'Failed to load DCA status');
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!stale()) setLoading(false);
       }
     };
 
     load();
     const interval = setInterval(load, REFRESH_MS);
+    // Switching provider destroys the chain clients; reload now instead of at
+    // the next refresh, which also reconnects the chains this hook reads.
+    const providerSwitch = providerModeChange$.subscribe(() => {
+      generation += 1;
+      void load();
+    });
     return () => {
       cancelled = true;
       clearInterval(interval);
+      providerSwitch.unsubscribe();
     };
   }, [network]);
 
